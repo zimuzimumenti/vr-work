@@ -1,0 +1,2403 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>A-Frame Spatial Portal - Dual-Side Color Lock</title>
+  <script src="https://aframe.io/releases/1.6.0/aframe.min.js"></script>
+  <script>
+    // =========================================================================
+    // [概要]
+    // A-Frame (Three.js) のステンシルバッファとローカルクリッピング平面 (THREE.Plane) を
+    // 組み合わせて、2つの空間（昼の部屋 / 夜の部屋）をゲート越しに覗き込み・通過できる
+    // 空間ポータルと、両面覗き込みカラーロックパズルの実装。
+    //
+    // [ゲーム仕様]
+    // - 初期状態ではゲートの前後両側に柵があり、ゲート通過が制限される。
+    // - 昼と夜の部屋でクリスタルを同じ位置に配置（昼側は初期消灯、夜側はランダム正解色で発光）。
+    // - ゲートの前後両側から夜の部屋を覗き込み、昼のクリスタルを夜と同じ色に合わせると
+    //   3つ揃ったときに前後の柵が下がってゲートを通れるようになる。
+    // - ゲート枠そのものには常時当たり判定（移動制限）があり、柵降下後も枠にはぶつかる。
+    // ※ 光や影（シャドウマップ・動的ライト）は使用せず、ジオメトリ構成と動き・色・輪郭線で演出。
+    //
+    // [追加ゲーム仕様：動力供給ギミック]
+    // - 色合わせを解いた後、夜の部屋にある2つの動力源（クリック/トリガー）を起動する。
+    // - 動力源から床の導線（タイル）を伝って力が流れ、2本が合流してゲートへ向かい、
+    //   ゲートを通って昼の部屋の導線へ続き、昼の部屋の装置まで電力が届く。
+    // - 電力が届いた昼の装置を起動すると、昼の部屋は華やか（旗・風船・紙吹雪・配色変化）、
+    //   夜の部屋は幻想的（浮遊してきらめく菱形・流星群・夜空に描かれる星座・大きくなる月・配色変化）に変化する。
+    // - 装置起動前は隅の円柱の代わりに木・茂み・ベンチ（昼）/ 針葉樹（夜）を配置し、
+    //   円柱は装置起動後にだけせり上がって旗飾りの支柱になる。
+    //
+    // [微調整用パラメータ]
+    // - approachTriggerDist : ゲート手前でマスク・境界移動を発火させる距離(m)
+    // - farResetDist        : ゲート中央からこの距離以上離れると中央位置へ戻す閾値(m)
+    // - planeShiftOffset    : 判定時にマスク・クリップ面・切替境界をローカルZ上で動かす距離(m)
+    // - switchLeadOffset    : マスク位置に到達する何m手前で空間切替判定を発火させるか(m)
+    // - boundsHalfX / Z     : 外周の塀（±11m付近）より外へ出られないようにする移動制限の半幅(m)
+    // - POWER_TUNING        : 電力が各区間を流れる所要時間(秒)
+    // =========================================================================
+    const PORTAL_TUNING = {
+      approachTriggerDist: 0.45,
+      farResetDist: 0.5,
+      planeShiftOffset: 0.12,
+      switchLeadOffset: 0.1,
+      boundsHalfX: 10.3,
+      boundsHalfZ: 10.3
+    };
+
+    const PALETTE = [
+      { id: 'red', color: '#ef4444' },
+      { id: 'blue', color: '#3b82f6' },
+      { id: 'yellow', color: '#eab308' },
+      { id: 'green', color: '#22c55e' }
+    ];
+
+    function generateRandomAnswers() {
+      const answers = [];
+      for (let i = 0; i < 3; i++) {
+        const idx = Math.floor(Math.random() * PALETTE.length);
+        answers.push(PALETTE[idx]);
+      }
+      return answers;
+    }
+
+    const PUZZLE_STATE = {
+      answers: generateRandomAnswers(),
+      dialIndices: [-1, -1, -1], // -1 は初期消灯状態
+      solved: false,
+      listeners: new Set(),
+
+      cycleDial: function (slotIndex) {
+        if (this.solved || slotIndex < 0 || slotIndex > 2) return;
+        this.dialIndices[slotIndex] = (this.dialIndices[slotIndex] + 1) % PALETTE.length;
+        this.checkSolved();
+        this.notify();
+      },
+
+      isSlotMatched: function (slotIndex) {
+        const currentIdx = this.dialIndices[slotIndex];
+        if (currentIdx < 0) return false;
+        return PALETTE[currentIdx].id === this.answers[slotIndex].id;
+      },
+
+      getMatchedCount: function () {
+        let count = 0;
+        for (let i = 0; i < 3; i++) {
+          if (this.isSlotMatched(i)) count++;
+        }
+        return count;
+      },
+
+      checkSolved: function () {
+        if (this.getMatchedCount() === 3) {
+          this.solved = true;
+        }
+      },
+
+      resetPuzzle: function () {
+        this.answers = generateRandomAnswers();
+        this.dialIndices = [-1, -1, -1];
+        this.solved = false;
+        this.notify();
+      },
+
+      subscribe: function (fn) {
+        this.listeners.add(fn);
+        fn(this);
+      },
+
+      notify: function () {
+        this.listeners.forEach((fn) => fn(this));
+      }
+    };
+
+    // =========================================================================
+    // [追加] 動力供給ギミックの状態管理
+    // - sources  : 夜の部屋の動力源2基の起動状態
+    // - progress : 導線タイルの点灯進行度(0..1)
+    //     a  : 動力源A → 合流点 / b : 動力源B → 合流点
+    //     tn : 合流点 → ゲート(夜側)  / td : ゲート(昼側) → 昼の装置
+    // - delivered: 昼の装置まで電力が届いたか
+    // - deviceOn : 昼の装置を起動したか（昼=華やか / 夜=幻想的 演出の発火条件）
+    // =========================================================================
+    const POWER_TUNING = {
+      branchTime: 2.5, // 動力源から合流点までの伝送時間(秒)
+      trunkTime: 2.0,  // 合流点からゲートまでの伝送時間(秒)
+      dayTime: 3.5     // ゲートから昼の装置までの伝送時間(秒)
+    };
+
+    const POWER_STATE = {
+      sources: [false, false],
+      progress: { a: 0, b: 0, tn: 0, td: 0 },
+      delivered: false,
+      deviceOn: false,
+      listeners: new Set(),
+
+      activateSource: function (idx) {
+        if (!PUZZLE_STATE.solved || idx < 0 || idx > 1 || this.sources[idx]) return;
+        this.sources[idx] = true;
+        this.notify();
+      },
+
+      activateDevice: function () {
+        if (!this.delivered || this.deviceOn) return;
+        this.deviceOn = true;
+        this.notify();
+      },
+
+      advance: function (dt) {
+        if (!PUZZLE_STATE.solved) return;
+        const p = this.progress;
+        if (this.sources[0] && p.a < 1) p.a = Math.min(1, p.a + dt / POWER_TUNING.branchTime);
+        if (this.sources[1] && p.b < 1) p.b = Math.min(1, p.b + dt / POWER_TUNING.branchTime);
+        if (p.a >= 1 && p.b >= 1 && p.tn < 1) p.tn = Math.min(1, p.tn + dt / POWER_TUNING.trunkTime);
+        if (p.tn >= 1 && p.td < 1) p.td = Math.min(1, p.td + dt / POWER_TUNING.dayTime);
+        if (p.td >= 1 && !this.delivered) {
+          this.delivered = true;
+          this.notify();
+        }
+      },
+
+      reset: function () {
+        this.sources = [false, false];
+        this.progress = { a: 0, b: 0, tn: 0, td: 0 };
+        this.delivered = false;
+        this.deviceOn = false;
+        this.notify();
+      },
+
+      subscribe: function (fn) {
+        this.listeners.add(fn);
+        fn(this);
+      },
+
+      notify: function () {
+        this.listeners.forEach((fn) => fn(this));
+      }
+    };
+
+    /**
+     * ポータル用に差し替え済みの2種類のマテリアル（current / target）の両方へ色を反映する。
+     */
+    function setPortalColor(node, color) {
+      if (!node) return;
+      if (node.material && node.material.color) node.material.color.copy(color);
+      const mats = node.userData && node.userData._portalMats;
+      if (mats) {
+        if (mats.current && mats.current.color) mats.current.color.copy(color);
+        if (mats.target && mats.target.color) mats.target.color.copy(color);
+      }
+    }
+
+    const PARTY_DAY_COLORS = ['#ef4444', '#f97316', '#facc15', '#22c55e', '#38bdf8', '#a855f7', '#ec4899'];
+    const PARTY_NIGHT_COLORS = ['#22d3ee', '#a78bfa', '#f0abfc', '#86efac', '#93c5fd', '#fda4af'];
+
+    /**
+     * 1. ポータルレンダリング管理コンポーネント (portal-system)
+     * - #portal-mask : 描画領域にステンシル値 1 を書き込む（不可視マスク）
+     * - 現在空間(current) : stencil != 1 の領域を描画
+     * - 向こう側空間(target) : stencil == 1 の領域のみ描画 + クリップ面(this.clipPlane)で手前側を切断
+     */
+    AFRAME.registerComponent('portal-system', {
+      schema: {
+        dayRoom: { type: 'selector' },
+        nightRoom: { type: 'selector' },
+        portalMask: { type: 'selector' },
+        portalFrame: { type: 'selector' },
+        portalGate: { type: 'selector' },
+        currentSpace: { type: 'string', default: 'day' },
+        approachTriggerDist: { type: 'number', default: PORTAL_TUNING.approachTriggerDist },
+        farResetDist: { type: 'number', default: PORTAL_TUNING.farResetDist },
+        planeShiftOffset: { type: 'number', default: PORTAL_TUNING.planeShiftOffset },
+        switchLeadOffset: { type: 'number', default: PORTAL_TUNING.switchLeadOffset },
+        boundsHalfX: { type: 'number', default: PORTAL_TUNING.boundsHalfX },
+        boundsHalfZ: { type: 'number', default: PORTAL_TUNING.boundsHalfZ }
+      },
+
+      init: function () {
+        this.maskMesh = null;
+        this.clipPlane = new THREE.Plane();
+        this.gatePos = new THREE.Vector3();
+        this.gateNormal = new THREE.Vector3();
+        this.cameraWorldPos = new THREE.Vector3();
+        this.gateLocalCamPos = new THREE.Vector3();
+        this.lastClipSign = null;
+        this.appliedSpace = null;
+        this._meshWorldPos = new THREE.Vector3();
+        this._meshLocalPos = new THREE.Vector3();
+        this._box3 = new THREE.Box3();
+        this._boxSize = new THREE.Vector3();
+
+        this.shiftedDirection = 0;
+        this.currentLocalPlaneZ = 0;
+        this.currentSwitchZ = 0;
+        this.lastPlaneZ = null;
+        this._planePointWorld = new THREE.Vector3();
+
+        const renderer = this.el.sceneEl.renderer;
+        if (renderer) {
+          renderer.localClippingEnabled = true;
+        }
+
+        const onReady = () => {
+          this.setupMask();
+          this.setupFrame();
+          this.updateClipPlaneDirection(true);
+          this.updateSpaceState(this.data.currentSpace, true);
+          this.updateHud();
+        };
+
+        if (this.el.sceneEl.hasLoaded) {
+          onReady();
+        } else {
+          this.el.sceneEl.addEventListener('loaded', onReady, { once: true });
+        }
+      },
+
+      /**
+       * 外周の塀、常時有効なゲート枠の当たり判定、およびパズル未解除時の前後柵による
+       * 移動制限をカメラおよび rig のワールド座標（X・Z）に適用する。
+       */
+      clampMovementBounds: function () {
+        const camera = this.el.sceneEl.camera;
+        if (!camera) return;
+
+        const rigEl = camera.el?.parentEl;
+        const maxX = Math.max(0.5, this.data.boundsHalfX);
+        const maxZ = Math.max(0.5, this.data.boundsHalfZ);
+
+        if (camera.parent) {
+          camera.parent.updateMatrixWorld(true);
+        } else {
+          camera.updateMatrixWorld(true);
+        }
+        camera.getWorldPosition(this.cameraWorldPos);
+
+        let x = Math.max(-maxX, Math.min(maxX, this.cameraWorldPos.x));
+        let z = Math.max(-maxZ, Math.min(maxZ, this.cameraWorldPos.z));
+
+        // 1. ゲート枠（左右の柱 x = ±1.1, width = 0.2, depth = 0.28）への常時当たり判定
+        const frameHalfZ = 0.34;
+        if (Math.abs(z) < frameHalfZ) {
+          if (Math.abs(x) >= 0.92 && Math.abs(x) < 1.32) {
+            if (Math.abs(this.cameraWorldPos.x) < 1.12) {
+              x = this.cameraWorldPos.x >= 0 ? 0.92 : -0.92;
+            } else {
+              x = this.cameraWorldPos.x >= 0 ? 1.32 : -1.32;
+            }
+          }
+        }
+
+        // 2. 柵が下がるまではゲート開口部（|x| < 0.92m, z: -0.75〜0.75m）を通過できないように制限
+        if (!PUZZLE_STATE.solved) {
+          if (Math.abs(x) < 0.92 && z > -0.75 && z < 0.75) {
+            if (this.cameraWorldPos.z >= 0) {
+              z = 0.75;
+            } else {
+              z = -0.75;
+            }
+          }
+        }
+
+        const dx = x - this.cameraWorldPos.x;
+        const dz = z - this.cameraWorldPos.z;
+
+        if (Math.abs(dx) > 1e-6 || Math.abs(dz) > 1e-6) {
+          if (rigEl && rigEl.object3D) {
+            rigEl.object3D.position.x += dx;
+            rigEl.object3D.position.z += dz;
+            rigEl.object3D.updateMatrixWorld(true);
+          } else if (camera.el) {
+            camera.el.object3D.position.x += dx;
+            camera.el.object3D.position.z += dz;
+            camera.el.object3D.updateMatrixWorld(true);
+          }
+        }
+      },
+
+      /**
+       * 床・外周壁・背景球など大きな構造物かどうかをジオメトリのバウンディングボックスサイズから判定する。
+       */
+      isLargeStructureMesh: function (node) {
+        if (!node || !node.geometry) return false;
+        if (!node.geometry.boundingBox) {
+          node.geometry.computeBoundingBox();
+        }
+        if (!node.geometry.boundingBox) return false;
+        this._box3.copy(node.geometry.boundingBox);
+        this._box3.getSize(this._boxSize);
+        const maxDim = Math.max(this._boxSize.x, this._boxSize.y, this._boxSize.z);
+        return maxDim >= 10.0;
+      },
+
+      /**
+       * カメラの進行方向に応じて、マスク貫通前の空間切替判定Z座標を算出する。
+       */
+      getEffectiveSwitchZ: function (camLocalZ) {
+        const lead = Math.max(0, this.data.switchLeadOffset || 0);
+        if (camLocalZ >= this.currentLocalPlaneZ) {
+          return this.currentLocalPlaneZ + lead;
+        }
+        return this.currentLocalPlaneZ - lead;
+      },
+
+      /**
+       * ゲート付近での接近・空間切替直後・離脱に応じて、
+       * マスク・クリップ面・空間切替境界のローカルZ位置を更新する。
+       */
+      updateDynamicBoundaries: function (camLocalX, camLocalY, camLocalZ, spaceJustSwitched = false) {
+        const gateEl = this.data.portalGate;
+        if (!gateEl) return;
+
+        const halfW = (gateEl.components['portal-gate']?.data.width || 2.0) * 0.5;
+        const height = gateEl.components['portal-gate']?.data.height || 2.6;
+        const withinXY = Math.abs(camLocalX) <= halfW && camLocalY >= 0 && camLocalY <= height;
+
+        const approachDist = Math.max(0.05, this.data.approachTriggerDist);
+        const resetDist = Math.max(approachDist + 0.05, this.data.farResetDist);
+        const offset = Math.max(0.005, this.data.planeShiftOffset);
+
+        if (Math.abs(camLocalZ) >= resetDist || !withinXY) {
+          this.shiftedDirection = 0;
+          this.currentLocalPlaneZ = 0;
+          this.currentSwitchZ = this.getEffectiveSwitchZ(camLocalZ);
+        } else if (spaceJustSwitched) {
+          if (this.shiftedDirection !== 0) {
+            this.shiftedDirection = -this.shiftedDirection;
+          } else {
+            this.shiftedDirection = camLocalZ >= 0 ? 1 : -1;
+          }
+          this.currentLocalPlaneZ = this.shiftedDirection * offset;
+          this.currentSwitchZ = this.getEffectiveSwitchZ(camLocalZ);
+        } else if (this.shiftedDirection === 0 && withinXY) {
+          if (camLocalZ > 0 && camLocalZ <= approachDist) {
+            this.shiftedDirection = -1;
+            this.currentLocalPlaneZ = -offset;
+            this.currentSwitchZ = this.getEffectiveSwitchZ(camLocalZ);
+          } else if (camLocalZ < 0 && Math.abs(camLocalZ) <= approachDist) {
+            this.shiftedDirection = 1;
+            this.currentLocalPlaneZ = offset;
+            this.currentSwitchZ = this.getEffectiveSwitchZ(camLocalZ);
+          } else {
+            this.currentSwitchZ = this.getEffectiveSwitchZ(camLocalZ);
+          }
+        } else {
+          this.currentSwitchZ = this.getEffectiveSwitchZ(camLocalZ);
+        }
+
+        const maskEl = this.data.portalMask;
+        if (maskEl) {
+          maskEl.object3D.position.z = this.currentLocalPlaneZ;
+        }
+      },
+
+      /**
+       * 向こう側空間(target)をクリップする THREE.Plane の位置と法線向きを更新する。
+       */
+      updateClipPlaneDirection: function (force = false) {
+        const gateEl = this.data.portalGate;
+        const camera = this.el.sceneEl.camera;
+        if (!gateEl || !camera) return;
+
+        if (camera.parent) {
+          camera.parent.updateMatrixWorld(true);
+        } else {
+          camera.updateMatrixWorld(true);
+        }
+        gateEl.object3D.updateMatrixWorld(true);
+        camera.getWorldPosition(this.cameraWorldPos);
+
+        this.gateLocalCamPos.copy(this.cameraWorldPos);
+        gateEl.object3D.worldToLocal(this.gateLocalCamPos);
+
+        const sign = this.gateLocalCamPos.z >= this.currentLocalPlaneZ ? 1 : -1;
+        const planeChanged = this.lastPlaneZ === null || Math.abs(this.currentLocalPlaneZ - this.lastPlaneZ) > 1e-6;
+        if (!force && sign === this.lastClipSign && !planeChanged) return;
+        this.lastClipSign = sign;
+        this.lastPlaneZ = this.currentLocalPlaneZ;
+
+        this._planePointWorld.set(0, 1.3, this.currentLocalPlaneZ);
+        gateEl.object3D.localToWorld(this._planePointWorld);
+        this.gatePos.copy(this._planePointWorld);
+
+        this.gateNormal.set(0, 0, sign === 1 ? -1 : 1).transformDirection(gateEl.object3D.matrixWorld).normalize();
+        this.clipPlane.setFromNormalAndCoplanarPoint(this.gateNormal, this.gatePos);
+      },
+
+      /**
+       * 現在空間(current)のメッシュのうち、クリップ面とカメラの間にある小道具などの遮蔽物を
+       * ゲート枠と同じ描画条件（AlwaysStencilFunc, stencilWrite:false, renderOrder:4）へ切り替える。
+       */
+      updateFrontOccluders: function () {
+        const gateEl = this.data.portalGate;
+        const camera = this.el.sceneEl.camera;
+        const activeRoom = this.data.currentSpace === 'day' ? this.data.dayRoom : this.data.nightRoom;
+        if (!gateEl || !camera || !activeRoom) return;
+
+        if (camera.parent) {
+          camera.parent.updateMatrixWorld(true);
+        } else {
+          camera.updateMatrixWorld(true);
+        }
+        gateEl.object3D.updateMatrixWorld(true);
+        activeRoom.object3D.updateMatrixWorld(true);
+
+        camera.getWorldPosition(this.cameraWorldPos);
+        this.gateLocalCamPos.copy(this.cameraWorldPos);
+        gateEl.object3D.worldToLocal(this.gateLocalCamPos);
+        const camZ = this.gateLocalCamPos.z;
+        const planeZ = this.currentLocalPlaneZ;
+
+        activeRoom.object3D.traverse((node) => {
+          if (node.isMesh && node.material && node.userData._portalRole === 'current') {
+            if (node.userData._isLargeStructure) {
+              if (node.material.stencilFunc !== THREE.NotEqualStencilFunc) {
+                node.material.stencilWrite = true;
+                node.material.stencilFunc = THREE.NotEqualStencilFunc;
+                node.material.needsUpdate = true;
+              }
+              node.renderOrder = 2;
+              return;
+            }
+
+            node.getWorldPosition(this._meshWorldPos);
+            this._meshLocalPos.copy(this._meshWorldPos);
+            gateEl.object3D.worldToLocal(this._meshLocalPos);
+
+            const isInFrontOfGate =
+              (camZ >= planeZ && this._meshLocalPos.z > planeZ && this._meshLocalPos.z < camZ) ||
+              (camZ < planeZ && this._meshLocalPos.z < planeZ && this._meshLocalPos.z > camZ);
+
+            if (isInFrontOfGate) {
+              if (node.material.stencilFunc !== THREE.AlwaysStencilFunc) {
+                node.material.stencilWrite = false;
+                node.material.stencilFunc = THREE.AlwaysStencilFunc;
+                node.material.needsUpdate = true;
+              }
+              node.renderOrder = 4;
+            } else {
+              if (node.material.stencilFunc !== THREE.NotEqualStencilFunc) {
+                node.material.stencilWrite = true;
+                node.material.stencilFunc = THREE.NotEqualStencilFunc;
+                node.material.needsUpdate = true;
+              }
+              node.renderOrder = 2;
+            }
+          }
+        });
+      },
+
+      tick: function () {
+        this.clampMovementBounds();
+        const gateEl = this.data.portalGate;
+        const camera = this.el.sceneEl.camera;
+        if (gateEl && camera) {
+          if (camera.parent) {
+            camera.parent.updateMatrixWorld(true);
+          } else {
+            camera.updateMatrixWorld(true);
+          }
+          gateEl.object3D.updateMatrixWorld(true);
+          camera.getWorldPosition(this.cameraWorldPos);
+          this.gateLocalCamPos.copy(this.cameraWorldPos);
+          gateEl.object3D.worldToLocal(this.gateLocalCamPos);
+          this.updateDynamicBoundaries(this.gateLocalCamPos.x, this.gateLocalCamPos.y, this.gateLocalCamPos.z, false);
+        }
+        this.updateClipPlaneDirection(false);
+        this.updateFrontOccluders();
+      },
+
+      setupMask: function () {
+        const maskEl = this.data.portalMask;
+        if (!maskEl) return;
+
+        const width = parseFloat(maskEl.getAttribute('width')) || 2.0;
+        const height = parseFloat(maskEl.getAttribute('height')) || 2.6;
+
+        const geo = new THREE.PlaneGeometry(width, height);
+        const mat = new THREE.MeshBasicMaterial({
+          color: 0xff00ff,
+          colorWrite: false,
+          depthWrite: false,
+          side: THREE.DoubleSide,
+          stencilWrite: true,
+          stencilRef: 1,
+          stencilFunc: THREE.AlwaysStencilFunc,
+          stencilFail: THREE.KeepStencilOp,
+          stencilZFail: THREE.KeepStencilOp,
+          stencilZPass: THREE.ReplaceStencilOp
+        });
+
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.renderOrder = 1;
+        maskEl.setObject3D('mesh', mesh);
+        this.maskMesh = mesh;
+      },
+
+      setupFrame: function () {
+        const frameEl = this.data.portalFrame;
+        if (!frameEl) return;
+
+        frameEl.object3D.traverse((node) => {
+          if (node.isMesh) {
+            node.renderOrder = 4;
+            if (node.material) {
+              node.material.stencilWrite = false;
+              node.material.stencilFunc = THREE.AlwaysStencilFunc;
+              node.material.clippingPlanes = null;
+              node.material.needsUpdate = true;
+            }
+          }
+        });
+      },
+
+      /**
+       * 部屋配下の各メッシュに「現在空間用」または「向こう側空間用」の
+       * ステンシル・クリッピング設定を適用する。マテリアルはメッシュごとにキャッシュして再利用する。
+       */
+      applyRoomStencil: function (roomEl, isPortalTarget) {
+        if (!roomEl) return;
+
+        roomEl.object3D.traverse((node) => {
+          if (node.isMesh && node.material) {
+            if (node.userData._isLargeStructure === undefined) {
+              node.userData._isLargeStructure = this.isLargeStructureMesh(node);
+            }
+
+            if (!node.userData._portalMats) {
+              const baseMat = node.material;
+              const color = baseMat.color ? baseMat.color.clone() : new THREE.Color(0xffffff);
+              const side = baseMat.side !== undefined ? baseMat.side : THREE.FrontSide;
+              const wireframe = Boolean(baseMat.wireframe);
+
+              const currentMat = new THREE.MeshBasicMaterial({
+                color: color,
+                side: side,
+                wireframe: wireframe,
+                depthTest: true,
+                depthWrite: true,
+                stencilWrite: true,
+                stencilRef: 1,
+                stencilFunc: THREE.NotEqualStencilFunc,
+                stencilFail: THREE.KeepStencilOp,
+                stencilZFail: THREE.KeepStencilOp,
+                stencilPass: THREE.KeepStencilOp,
+                stencilZPass: THREE.KeepStencilOp,
+                clippingPlanes: null,
+                clipShadows: false
+              });
+
+              const targetMat = new THREE.MeshBasicMaterial({
+                color: color.clone(),
+                side: side,
+                wireframe: wireframe,
+                depthTest: true,
+                depthWrite: true,
+                stencilWrite: true,
+                stencilRef: 1,
+                stencilFunc: THREE.EqualStencilFunc,
+                stencilFail: THREE.KeepStencilOp,
+                stencilZFail: THREE.KeepStencilOp,
+                stencilPass: THREE.KeepStencilOp,
+                stencilZPass: THREE.KeepStencilOp,
+                clippingPlanes: [this.clipPlane],
+                clipShadows: false
+              });
+
+              node.userData._portalMats = {
+                current: currentMat,
+                target: targetMat
+              };
+
+              if (baseMat !== currentMat && baseMat !== targetMat && baseMat.dispose) {
+                baseMat.dispose();
+              }
+            }
+
+            const mats = node.userData._portalMats;
+            node.material = isPortalTarget ? mats.target : mats.current;
+            node.material.stencilWrite = true;
+            node.material.stencilFunc = isPortalTarget ? THREE.EqualStencilFunc : THREE.NotEqualStencilFunc;
+            node.userData._portalRole = isPortalTarget ? 'target' : 'current';
+            node.renderOrder = isPortalTarget ? 3 : 2;
+          }
+        });
+      },
+
+      updateSpaceState: function (newSpace, force = false) {
+        if (!force && this.appliedSpace === newSpace && this.data.currentSpace === newSpace) {
+          return;
+        }
+        this.data.currentSpace = newSpace;
+        this.appliedSpace = newSpace;
+        this.updateClipPlaneDirection(true);
+        if (newSpace === 'day') {
+          this.applyRoomStencil(this.data.dayRoom, false);
+          this.applyRoomStencil(this.data.nightRoom, true);
+        } else {
+          this.applyRoomStencil(this.data.nightRoom, false);
+          this.applyRoomStencil(this.data.dayRoom, true);
+        }
+        this.updateFrontOccluders();
+        this.updateHud();
+        PUZZLE_STATE.notify();
+      },
+
+      updateHud: function () {
+        const hud = document.getElementById('hud-space');
+        if (hud) {
+          hud.textContent = this.data.currentSpace === 'day' ? '昼の部屋 (Day)' : '夜の部屋 (Night)';
+        }
+        const statusEl = document.getElementById('hud-puzzle');
+        if (statusEl) {
+          statusEl.textContent = PUZZLE_STATE.solved ? '解除完了 (前後柵開放)' : '謎解き進行中';
+        }
+      },
+
+      toggleMaskDebug: function (enabled) {
+        if (!this.maskMesh) return;
+        this.maskMesh.material.colorWrite = enabled;
+        this.maskMesh.material.transparent = enabled;
+        this.maskMesh.material.opacity = enabled ? 0.35 : 1.0;
+        this.maskMesh.material.needsUpdate = true;
+      }
+    });
+
+    /**
+     * 4. 両面覗き込みカラーロックパズルコンポーネント (portal-puzzle)
+     * - role="night-hint" : 夜の部屋に配置。slot(0..2)に対応するランダム正解色で光るヒント結晶
+     * - role="day-dial"   : 昼の部屋に配置。初期は消灯状態、触れると色を切り替え、3つ揃うと柵が下がる
+     * - role="gate-fence" : ゲートの前後に配置された柵。3つ揃うと地面下へ下がって通過可能になる
+     */
+    AFRAME.registerComponent('portal-puzzle', {
+      schema: {
+        role: { type: 'string', default: 'day-dial' },
+        slot: { type: 'number', default: 0 },
+        portalSystem: { type: 'selector', default: '#portal-manager' },
+        spinSpeed: { type: 'number', default: 0.8 },
+        bobHeight: { type: 'number', default: 0.06 }
+      },
+
+      init: function () {
+        this.baseY = this.el.object3D.position.y;
+        this.phase = this.data.slot * 1.1;
+
+        this.onInteract = () => {
+          const sys = this.data.portalSystem?.components['portal-system'];
+          const currentSpace = sys ? sys.data.currentSpace : 'day';
+          if (this.data.role === 'day-dial' && currentSpace === 'day') {
+            PUZZLE_STATE.cycleDial(this.data.slot);
+            sys?.updateHud();
+          }
+        };
+
+        this.el.addEventListener('click', this.onInteract);
+        this.el.addEventListener('triggerdown', this.onInteract);
+
+        this.applyPuzzleVisual = () => {
+          const mesh = this.el.getObject3D('mesh');
+          const mat = mesh && mesh.material;
+
+          if (this.data.role === 'night-hint') {
+            const ans = PUZZLE_STATE.answers[this.data.slot] || PALETTE[0];
+            if (mat && mat.color) {
+              mat.color.set(ans.color);
+            }
+          } else if (this.data.role === 'day-dial') {
+            const idx = PUZZLE_STATE.dialIndices[this.data.slot];
+            // 初期状態(-1)は消灯色（#4b5563）
+            const hex = idx >= 0 ? PALETTE[idx].color : '#4b5563';
+            if (mat && mat.color) {
+              mat.color.set(hex);
+            }
+          }
+        };
+
+        PUZZLE_STATE.subscribe(this.applyPuzzleVisual);
+      },
+
+      tick: function (time, delta) {
+        const dt = (delta || 16.6) / 1000;
+        this.phase += dt * 2.0;
+
+        if (this.data.role === 'night-hint' || this.data.role === 'day-dial') {
+          this.el.object3D.rotation.y += this.data.spinSpeed * dt;
+          this.el.object3D.position.y = this.baseY + Math.sin(this.phase) * this.data.bobHeight;
+        } else if (this.data.role === 'gate-fence') {
+          const targetY = PUZZLE_STATE.solved ? -2.8 : 0;
+          const currentY = this.el.object3D.position.y;
+          const nextY = currentY + (targetY - currentY) * Math.min(1, dt * 3.5);
+          this.el.object3D.position.y = nextY;
+        }
+      },
+
+      remove: function () {
+        this.el.removeEventListener('click', this.onInteract);
+        this.el.removeEventListener('triggerdown', this.onInteract);
+        PUZZLE_STATE.listeners.delete(this.applyPuzzleVisual);
+      }
+    });
+
+    /**
+     * 5. 八面体用 輪郭強調ワイヤーフレームコンポーネント (outline-shell)
+     * 八面体の輪郭線をくっきり見せるため、わずかに拡大したワイヤーフレームの子メッシュを重ねる。
+     */
+    AFRAME.registerComponent('outline-shell', {
+      schema: {
+        color: { type: 'string', default: '#ffffff' },
+        scale: { type: 'number', default: 1.04 }
+      },
+
+      init: function () {
+        const applyShell = () => {
+          const baseMesh = this.el.getObject3D('mesh');
+          if (!baseMesh || !baseMesh.geometry) return;
+          if (this.el.getObject3D('outline-mesh')) return;
+
+          const outlineMat = new THREE.MeshBasicMaterial({
+            color: new THREE.Color(this.data.color),
+            wireframe: true
+          });
+          const outlineMesh = new THREE.Mesh(baseMesh.geometry, outlineMat);
+          outlineMesh.scale.setScalar(this.data.scale);
+          this.el.setObject3D('outline-mesh', outlineMesh);
+        };
+
+        if (this.el.getObject3D('mesh')) {
+          applyShell();
+        } else {
+          this.el.addEventListener('object3dset', applyShell, { once: true });
+        }
+      }
+    });
+
+    /**
+     * 6. [追加] 電力フロー進行コンポーネント (power-flow)
+     * 毎フレーム POWER_STATE を進め、導線タイルの点灯進行度を更新する。
+     */
+    AFRAME.registerComponent('power-flow', {
+      tick: function (time, delta) {
+        const dt = Math.min(0.1, (delta || 16.6) / 1000);
+        POWER_STATE.advance(dt);
+      }
+    });
+
+    /**
+     * 7. [追加] 動力ノード・装置コンポーネント (power-node)
+     * - kind="source" : 夜の部屋の動力源（色合わせ解除後にクリックで起動）
+     * - kind="device" : 昼の部屋の装置（電力到達後にクリックで起動）
+     * - kind="hub"    : 2本の導線の合流点（2基起動後に点灯）
+     * 状態: off(消灯) / ready(起動可能・脈動) / on(起動済み)
+     */
+    AFRAME.registerComponent('power-node', {
+      schema: {
+        kind: { type: 'string', default: 'source' },
+        index: { type: 'number', default: 0 },
+        off: { type: 'string', default: '#475569' },
+        ready: { type: 'string', default: '#06b6d4' },
+        on: { type: 'string', default: '#22d3ee' },
+        spin: { type: 'boolean', default: true },
+        bobHeight: { type: 'number', default: 0.08 },
+        portalSystem: { type: 'selector', default: '#portal-manager' }
+      },
+
+      init: function () {
+        this.baseY = this.el.object3D.position.y;
+        this.phase = this.data.index * 1.7;
+        this.cOff = new THREE.Color(this.data.off);
+        this.cReady = new THREE.Color(this.data.ready);
+        this.cOn = new THREE.Color(this.data.on);
+        this.tmp = new THREE.Color();
+
+        this.onInteract = () => {
+          const sys = this.data.portalSystem?.components['portal-system'];
+          const space = sys ? sys.data.currentSpace : 'day';
+          if (this.data.kind === 'source' && space === 'night') {
+            POWER_STATE.activateSource(this.data.index);
+          } else if (this.data.kind === 'device' && space === 'day') {
+            POWER_STATE.activateDevice();
+          }
+        };
+        this.el.addEventListener('click', this.onInteract);
+        this.el.addEventListener('triggerdown', this.onInteract);
+      },
+
+      getStage: function () {
+        const k = this.data.kind;
+        if (k === 'source') {
+          if (POWER_STATE.sources[this.data.index]) return 'on';
+          return PUZZLE_STATE.solved ? 'ready' : 'off';
+        }
+        if (k === 'device') {
+          if (POWER_STATE.deviceOn) return 'on';
+          return POWER_STATE.delivered ? 'ready' : 'off';
+        }
+        if (k === 'hub') {
+          return (POWER_STATE.progress.a >= 1 && POWER_STATE.progress.b >= 1) ? 'on' : 'off';
+        }
+        return 'off';
+      },
+
+      tick: function (time, delta) {
+        const dt = (delta || 16.6) / 1000;
+        this.phase += dt * 2.0;
+        const stage = this.getStage();
+
+        if (this.data.spin) {
+          this.el.object3D.rotation.y += (stage === 'on' ? 2.2 : 0.6) * dt;
+        }
+        if (this.data.bobHeight > 0) {
+          this.el.object3D.position.y = this.baseY + Math.sin(this.phase) * this.data.bobHeight * (stage === 'on' ? 1.6 : 1);
+        }
+
+        const mesh = this.el.getObject3D('mesh');
+        if (!mesh) return;
+
+        if (stage === 'on') {
+          if (POWER_STATE.deviceOn) {
+            this.tmp.setHSL(((time * 0.0002) + this.data.index * 0.25) % 1, 0.85, 0.6);
+          } else {
+            this.tmp.copy(this.cOn);
+          }
+        } else if (stage === 'ready') {
+          this.tmp.lerpColors(this.cOff, this.cReady, 0.5 + 0.5 * Math.sin(time * 0.004));
+        } else {
+          this.tmp.copy(this.cOff);
+        }
+        setPortalColor(mesh, this.tmp);
+      },
+
+      remove: function () {
+        this.el.removeEventListener('click', this.onInteract);
+        this.el.removeEventListener('triggerdown', this.onInteract);
+      }
+    });
+
+    /**
+     * 8. [追加] 床の導線タイルコンポーネント (power-path)
+     * points（"x z, x z, ..." の折れ線）に沿って平たいタイルを敷き、POWER_STATE.progress[chain] に
+     * 応じて先頭から順に点灯させる。装置起動後は虹色/幻想色にゆらめく。
+     */
+    AFRAME.registerComponent('power-path', {
+      schema: {
+        chain: { type: 'string', default: 'a' },
+        points: { type: 'string', default: '0 0, 0 1' },
+        dim: { type: 'string', default: '#2d3a55' },
+        lit: { type: 'string', default: '#22d3ee' },
+        palette: { type: 'string', default: 'night' },
+        fit: { type: 'boolean', default: false } // true: 始点・終点ぴったりに収まるようタイル間隔を調整
+      },
+
+      init: function () {
+        this.dimColor = new THREE.Color(this.data.dim);
+        this.litColor = new THREE.Color(this.data.lit);
+        this.tmp = new THREE.Color();
+        this.tiles = [];
+        this.group = new THREE.Group();
+
+        const pts = this.data.points.split(',').map((s) => s.trim().split(/\s+/).map(Number));
+        const segs = [];
+        let total = 0;
+        for (let i = 0; i < pts.length - 1; i++) {
+          const dx = pts[i + 1][0] - pts[i][0];
+          const dz = pts[i + 1][1] - pts[i][1];
+          const L = Math.hypot(dx, dz);
+          if (L < 1e-6) continue;
+          segs.push({ x0: pts[i][0], z0: pts[i][1], dx: dx / L, dz: dz / L, L: L, start: total });
+          total += L;
+        }
+
+        const tileLen = 0.5;
+        const tileW = 0.26;
+        const tileH = 0.02;
+        const step = 0.6;
+        const geo = new THREE.BoxGeometry(tileLen, tileH, tileW);
+
+        const ds = [];
+        if (this.data.fit) {
+          const n = Math.max(1, Math.floor((total - tileLen) / step) + 1);
+          const stepFit = n > 1 ? (total - tileLen) / (n - 1) : 0;
+          for (let i = 0; i < n; i++) ds.push(tileLen / 2 + i * stepFit);
+        } else {
+          for (let d = tileLen / 2; d <= total - tileLen / 2 + 1e-6; d += step) ds.push(d);
+        }
+
+        for (const d of ds) {
+          let seg = segs[segs.length - 1];
+          for (let s = 0; s < segs.length; s++) {
+            if (d >= segs[s].start && d <= segs[s].start + segs[s].L) { seg = segs[s]; break; }
+          }
+          const local = d - seg.start;
+          const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: this.dimColor.clone() }));
+          mesh.position.set(seg.x0 + seg.dx * local, 0.012, seg.z0 + seg.dz * local);
+          mesh.rotation.y = Math.atan2(-seg.dz, seg.dx);
+          this.group.add(mesh);
+          this.tiles.push({ mesh: mesh, state: 0 });
+        }
+
+        this.el.setObject3D('path', this.group);
+      },
+
+      tick: function (time) {
+        const p = POWER_STATE.progress[this.data.chain] || 0;
+        const n = this.tiles.length;
+        const party = POWER_STATE.deviceOn;
+        const isDay = this.data.palette === 'day';
+
+        for (let i = 0; i < n; i++) {
+          const tile = this.tiles[i];
+          const lit = p * n > i;
+          if (party && lit) {
+            const hue = isDay
+              ? ((time * 0.0003) + i * 0.07) % 1
+              : 0.5 + 0.4 * (0.5 + 0.5 * Math.sin(time * 0.002 + i * 0.5));
+            this.tmp.setHSL(hue, isDay ? 0.9 : 0.85, 0.58);
+            setPortalColor(tile.mesh, this.tmp);
+            tile.state = 'party';
+          } else {
+            const st = lit ? 1 : 0;
+            if (tile.state !== st) {
+              setPortalColor(tile.mesh, st ? this.litColor : this.dimColor);
+              tile.state = st;
+            }
+          }
+        }
+      }
+    });
+
+    /**
+     * [追加] 装置起動後に色が移ろうコンポーネント (glow-cycle)
+     * 起動前は off 色。起動後は水色〜紫〜ピンクの間をゆっくり変化する（街灯の電球など。大きさは変えない）。
+     */
+    AFRAME.registerComponent('glow-cycle', {
+      schema: {
+        off: { type: 'string', default: '#fcd34d' },
+        phase: { type: 'number', default: 0 }
+      },
+
+      init: function () {
+        this.offC = new THREE.Color(this.data.off);
+        this.tmp = new THREE.Color();
+        this.on = false;
+        this.applied = false;
+        this.onState = (st) => {
+          this.on = st.deviceOn;
+          this.applied = false;
+        };
+        POWER_STATE.subscribe(this.onState);
+      },
+
+      tick: function (time) {
+        const mesh = this.el.getObject3D('mesh');
+        if (!mesh) return;
+        if (this.on) {
+          const w = 0.5 + 0.5 * Math.sin(time * 0.0008 + this.data.phase);
+          this.tmp.setHSL(0.5 + 0.4 * w, 0.85, 0.65);
+          setPortalColor(mesh, this.tmp);
+        } else if (!this.applied) {
+          setPortalColor(mesh, this.offC);
+          this.applied = true;
+        }
+      },
+
+      remove: function () {
+        POWER_STATE.listeners.delete(this.onState);
+      }
+    });
+
+    /**
+     * [追加] 装置起動で大きくなるコンポーネント (state-scale)
+     * POWER_STATE.deviceOn に応じて、等倍 → on 倍率へ滑らかに拡大する（夜の月など）。
+     */
+    AFRAME.registerComponent('state-scale', {
+      schema: {
+        on: { type: 'number', default: 2 },
+        duration: { type: 'number', default: 3 }
+      },
+
+      init: function () {
+        this.t = 0;
+        this.target = 0;
+        this.onState = (st) => {
+          this.target = st.deviceOn ? 1 : 0;
+        };
+        POWER_STATE.subscribe(this.onState);
+      },
+
+      tick: function (time, delta) {
+        if (this.t === this.target) return;
+        const step = ((delta || 16.6) / 1000) / Math.max(0.1, this.data.duration);
+        this.t = this.target > this.t
+          ? Math.min(this.target, this.t + step)
+          : Math.max(this.target, this.t - step);
+        const k = this.t * this.t * (3 - 2 * this.t);
+        this.el.object3D.scale.setScalar(1 + (this.data.on - 1) * k);
+      },
+
+      remove: function () {
+        POWER_STATE.listeners.delete(this.onState);
+      }
+    });
+
+    /**
+     * 9. [追加] 装置起動で色が変わるコンポーネント (state-tint)
+     * POWER_STATE.deviceOn に応じて、off 色 → on 色へ滑らかに変化させる。
+     */
+    AFRAME.registerComponent('state-tint', {
+      schema: {
+        off: { type: 'string', default: '#ffffff' },
+        on: { type: 'string', default: '#ffffff' },
+        duration: { type: 'number', default: 2.0 }
+      },
+
+      init: function () {
+        this.offColor = new THREE.Color(this.data.off);
+        this.onColor = new THREE.Color(this.data.on);
+        this.tmpColor = new THREE.Color();
+        this.t = 0;
+        this.target = 0;
+        this.onState = (s) => {
+          this.target = s.deviceOn ? 1 : 0;
+        };
+        POWER_STATE.subscribe(this.onState);
+      },
+
+      tick: function (time, delta) {
+        if (this.t === this.target) return;
+        const mesh = this.el.getObject3D('mesh');
+        if (!mesh) return;
+        const step = ((delta || 16.6) / 1000) / Math.max(0.1, this.data.duration);
+        this.t = this.target > this.t
+          ? Math.min(this.target, this.t + step)
+          : Math.max(this.target, this.t - step);
+        const k = this.t * this.t * (3 - 2 * this.t);
+        this.tmpColor.lerpColors(this.offColor, this.onColor, k);
+        setPortalColor(mesh, this.tmpColor);
+      },
+
+      remove: function () {
+        POWER_STATE.listeners.delete(this.onState);
+      }
+    });
+
+    /**
+     * 10. [追加] 装置起動後の演出コンポーネント (party-fx)
+     * type:
+     *   garland  : 2点間に紐を張り、紐から吊るした三角旗（昼）
+     *   balloons : 紐付きの風船（昼）
+     *   confetti : 降り注ぐ紙吹雪（昼）
+     *   fireflies: 漂ってきらめく小さな菱形（夜）
+     *   meteors  : 夜空を横切る流星群（夜）
+     *   pillars  : 夜の柱の飾り。頂上の結晶・柱に巻く光の帯・螺旋状に昇る菱形（夜）
+     *   constellations: 夜空に線を引いて描かれ、きらめく星座。こと座・カシオペヤ座・みなみじゅうじ座・はくちょう座（夜）
+     *   (arches / sprouts / ripples / beams / lanterns / aurora は現在シーンでは未使用)
+     * 光源・影は使わず、色付きジオメトリの動きだけで演出する。
+     */
+    AFRAME.registerComponent('party-fx', {
+      schema: {
+        type: { type: 'string', default: 'confetti' },
+        palette: { type: 'string', default: 'day' },
+        count: { type: 'number', default: 30 },
+        from: { type: 'vec3', default: { x: -6.8, y: 2.0, z: -6.2 } },
+        to: { type: 'vec3', default: { x: 6.8, y: 2.0, z: -6.2 } },
+        area: { type: 'number', default: 9 },
+        height: { type: 'number', default: 6 },
+        seed: { type: 'number', default: 1 }
+      },
+
+      init: function () {
+        this.items = [];
+        this.strings = [];
+        this.tmpC = new THREE.Color();
+        this.darkC = new THREE.Color('#1b1740');
+        this._camPos = new THREE.Vector3();
+        this.skyC = new THREE.Color('#1a0b3d'); // 起動後の夜空の色（流星のフェード先）
+        this.group = new THREE.Group();
+        this.group.visible = false;
+        this.t = 0;
+        this.on = false;
+
+        let seed = Math.floor(this.data.seed * 9301 + 49297) % 233280;
+        this.rand = () => {
+          seed = (seed * 9301 + 49297) % 233280;
+          return seed / 233280;
+        };
+
+        this.build();
+        this.el.setObject3D('party', this.group);
+
+        this.onState = (s) => {
+          this.on = s.deviceOn;
+          this.group.visible = this.on;
+          if (!this.on) this.t = 0;
+        };
+        POWER_STATE.subscribe(this.onState);
+      },
+
+      build: function () {
+        const d = this.data;
+        const pal = d.palette === 'night' ? PARTY_NIGHT_COLORS : PARTY_DAY_COLORS;
+        const mk = (geo, color, side) =>
+          new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: new THREE.Color(color), side: side || THREE.FrontSide }));
+        const rnd = this.rand;
+        const gateClear = (x, z) => Math.abs(x) < 1.6 && Math.abs(z) < 1.4;
+
+        if (d.type === 'garland') {
+          const SAG = 0.6;
+          const curve = (u) => new THREE.Vector3(
+            d.from.x + (d.to.x - d.from.x) * u,
+            d.from.y + (d.to.y - d.from.y) * u - SAG * 4 * u * (1 - u),
+            d.from.z + (d.to.z - d.from.z) * u
+          );
+
+          // 旗を吊るす紐（細い円柱をつないで曲線にする）
+          const span = Math.hypot(d.to.x - d.from.x, d.to.z - d.from.z);
+          const N = Math.max(12, Math.round(span * 2));
+          const up = new THREE.Vector3(0, 1, 0);
+          for (let i = 0; i < N; i++) {
+            const p0 = curve(i / N);
+            const p1 = curve((i + 1) / N);
+            const dir = new THREE.Vector3().subVectors(p1, p0);
+            const len = dir.length();
+            const seg = mk(new THREE.CylinderGeometry(0.022, 0.022, len, 5), '#f8fafc');
+            seg.position.copy(p0).add(p1).multiplyScalar(0.5);
+            seg.quaternion.setFromUnitVectors(up, dir.normalize());
+            this.group.add(seg);
+            this.strings.push({ obj: seg, delay: (i / N) * 0.8 });
+          }
+
+          // 三角旗：上辺が紐に接するよう、紐上の点を支点として吊るす
+          const geo = new THREE.ConeGeometry(0.2, 0.5, 3);
+          for (let j = 0; j < d.count; j++) {
+            const u = (j + 0.5) / d.count;
+            const g = new THREE.Group();
+            const m = mk(geo, pal[j % pal.length], THREE.DoubleSide);
+            m.rotation.x = Math.PI;
+            m.position.y = -0.25;
+            g.add(m);
+            const base = curve(u);
+            g.position.copy(base);
+            this.group.add(g);
+            this.items.push({ obj: g, base: base, delay: j * 0.04, ph: j });
+          }
+        } else if (d.type === 'balloons') {
+          const geo = new THREE.SphereGeometry(0.28, 14, 10);
+          geo.scale(1, 1.25, 1);
+          for (let j = 0; j < d.count; j++) {
+            let x = (rnd() - 0.5) * 2 * d.area;
+            let z = (rnd() - 0.5) * 2 * d.area;
+            if (gateClear(x, z)) { x += x >= 0 ? 2.0 : -2.0; }
+            const y = 1.8 + rnd() * 2.0;
+            const g = new THREE.Group();
+            g.add(mk(geo, pal[j % pal.length]));
+            const L = y - 0.35;
+            const str = mk(new THREE.CylinderGeometry(0.008, 0.008, L, 4), '#e5e7eb');
+            str.position.y = -0.35 - L / 2;
+            g.add(str);
+            const base = new THREE.Vector3(x, y, z);
+            g.position.copy(base);
+            this.group.add(g);
+            this.items.push({ obj: g, base: base, delay: rnd() * 2.0, ph: rnd() * 6.28 });
+          }
+        } else if (d.type === 'confetti') {
+          const geo = new THREE.PlaneGeometry(0.1, 0.06);
+          for (let j = 0; j < d.count; j++) {
+            const m = mk(geo, pal[j % pal.length], THREE.DoubleSide);
+            m.position.set((rnd() - 0.5) * 2 * d.area, rnd() * d.height, (rnd() - 0.5) * 2 * d.area);
+            m.rotation.set(rnd() * 6.28, rnd() * 6.28, rnd() * 6.28);
+            this.group.add(m);
+            this.items.push({ obj: m, delay: rnd() * 2.0, sp: 0.5 + rnd() * 0.6, spin: 1 + rnd() * 3, ph: rnd() * 6.28 });
+          }
+        } else if (d.type === 'fireflies') {
+          const geo = new THREE.OctahedronGeometry(0.09, 0);
+          for (let j = 0; j < d.count; j++) {
+            const m = mk(geo, pal[j % pal.length]);
+            const base = new THREE.Vector3((rnd() - 0.5) * 2 * d.area, 0.6 + rnd() * (d.height - 0.6), (rnd() - 0.5) * 2 * d.area);
+            m.position.copy(base);
+            this.group.add(m);
+            this.items.push({ obj: m, base: base, delay: rnd() * 2.0, ph: rnd() * 6.28, sp: 0.4 + rnd() * 0.6, r: 0.4 + rnd() * 0.9 });
+          }
+        } else if (d.type === 'lanterns') {
+          const geo = new THREE.SphereGeometry(0.2, 12, 8);
+          geo.scale(1, 1.25, 1);
+          for (let j = 0; j < d.count; j++) {
+            const m = mk(geo, pal[j % pal.length]);
+            let x = (rnd() - 0.5) * 2 * d.area;
+            let z = (rnd() - 0.5) * 2 * d.area;
+            if (gateClear(x, z)) { x += x >= 0 ? 2.0 : -2.0; }
+            const base = new THREE.Vector3(x, 0, z);
+            m.position.copy(base);
+            this.group.add(m);
+            this.items.push({ obj: m, base: base, y0: rnd() * (d.height + 1), sp: 0.25 + rnd() * 0.25, delay: rnd() * 2.0, ph: rnd() * 6.28 });
+          }
+        } else if (d.type === 'sprouts') {
+          // 床から伸びる光る草。ゲート・導線・動力源・結晶・木・柱の周囲は避ける
+          const geo = new THREE.ConeGeometry(0.06, 1, 5);
+          geo.translate(0, 0.5, 0);
+          const keep = [
+            [0, 0, 2.4], [-3.2, -3.0, 1.4], [3.2, -3.0, 1.4],
+            [0, -5.8, 1.4], [-2, 4.6, 1.4], [2, 4.6, 1.4],
+            [-8.2, -3.5, 1.0], [8.0, -3.0, 1.0], [-8.0, 3.0, 1.0], [8.2, 2.5, 1.0],
+            [-6.8, -6.2, 0.8], [6.8, -6.2, 0.8], [-6.8, 6.2, 0.8], [6.8, 6.2, 0.8]
+          ];
+          const blocked = (x, z) =>
+            keep.some((k) => Math.hypot(x - k[0], z - k[1]) < k[2]) ||
+            (Math.abs(x) < 0.7 && z > -3.6 && z < 0.0) ||
+            (Math.abs(z + 3.0) < 0.5 && Math.abs(x) < 3.2);
+          let placed = 0;
+          let guard = 0;
+          while (placed < d.count && guard++ < 600) {
+            const cx = (rnd() - 0.5) * 2 * d.area;
+            const cz = (rnd() - 0.5) * 2 * d.area;
+            if (blocked(cx, cz)) continue;
+            const n = 3 + Math.floor(rnd() * 3);
+            for (let k = 0; k < n; k++) {
+              const m = mk(geo, '#22d3ee');
+              m.position.set(cx + (rnd() - 0.5) * 0.5, 0, cz + (rnd() - 0.5) * 0.5);
+              const tilt = (rnd() - 0.5) * 0.4;
+              m.rotation.z = tilt;
+              this.group.add(m);
+              this.items.push({ obj: m, h: 0.5 + rnd() * 1.1, tilt: tilt, delay: rnd() * 2.0, ph: rnd() * 6.28 });
+            }
+            placed++;
+          }
+        } else if (d.type === 'ripples') {
+          // 半径12のリングを縮小して使う（床と同じ「大きな構造物」扱いにしてゲート越しの描画崩れを防ぐ）
+          const geo = new THREE.RingGeometry(11.6, 12, 64);
+          geo.rotateX(-Math.PI / 2);
+          const centers = [[0, 0, 9], [-3.2, -3.0, 6], [3.2, -3.0, 6]];
+          centers.forEach((c, ci) => {
+            for (let k = 0; k < 3; k++) {
+              const m = mk(geo, '#22d3ee', THREE.DoubleSide);
+              m.position.set(c[0], 0.03, c[1]);
+              m.visible = false;
+              this.group.add(m);
+              this.items.push({ obj: m, rmax: c[2], off: k / 3, delay: ci * 0.4 + k * 0.5 });
+            }
+          });
+        } else if (d.type === 'beams') {
+          // 地面から空へ伸びる光の柱（四隅の柱の位置と、その外側）
+          const geo = new THREE.CylinderGeometry(0.07, 0.07, 1, 6);
+          geo.translate(0, 0.5, 0);
+          const spots = [
+            [-6.8, -6.2, 16], [6.8, -6.2, 16], [-6.8, 6.2, 16], [6.8, 6.2, 16],
+            [-9.5, -9.5, 20], [9.5, -9.5, 20], [-9.5, 9.5, 20], [9.5, 9.5, 20]
+          ];
+          spots.forEach((sp, j) => {
+            const m = mk(geo, '#a78bfa');
+            m.position.set(sp[0], 0, sp[1]);
+            this.group.add(m);
+            this.items.push({ obj: m, h: sp[2], delay: j * 0.25, ph: j * 1.3 });
+          });
+        } else if (d.type === 'arches') {
+          // 夜の導線（トランク：x=0 の z=-3→0、枝：z=-3.0 の x=±2.5→0）の上に立つ光のアーチ
+          const geo = new THREE.TorusGeometry(0.95, 0.06, 8, 36, Math.PI);
+          const spots = [
+            [0, -0.8, 0], [0, -1.4, 0], [0, -2.0, 0],
+            [-1.5, -3.0, 1], [-2.2, -3.0, 1], [1.5, -3.0, 1], [2.2, -3.0, 1]
+          ];
+          spots.forEach((sp, j) => {
+            const m = mk(geo, '#22d3ee', THREE.DoubleSide);
+            m.position.set(sp[0], 0.02, sp[1]);
+            if (sp[2]) m.rotation.y = Math.PI / 2;
+            this.group.add(m);
+            this.items.push({ obj: m, idx: j, delay: j * 0.3 });
+          });
+        } else if (d.type === 'meteors') {
+          // 夜空を横切る流星。頭が太く尾が細い円錐を、進行方向と逆向きに尾を向けて飛ばす。
+          // 高空から斜めに落ち、地面の高さ(y=0)を越えて y=-5 まで進みながら、夜空の色へ溶けて消える。
+          const geo = new THREE.ConeGeometry(0.18, 4, 6);
+          const up = new THREE.Vector3(0, 1, 0);
+          const endY = -5;
+          for (let j = 0; j < d.count; j++) {
+            const m = mk(geo, pal[j % pal.length]);
+            m.visible = false;
+            const a = rnd() * 6.28;
+            const sgn = rnd() < 0.5 ? 1 : -1;
+            // 水平成分0.6・下向き0.8（単位ベクトル）
+            const dir = new THREE.Vector3(-Math.sin(a) * sgn * 0.6, -0.8, Math.cos(a) * sgn * 0.6);
+            const sy = 25 + rnd() * 5; // 天頂に近い高さ(約60度の仰角)から落とす。天球(半径35.5m)の内側に収まる範囲
+            const L = (sy - endY) / 0.8;
+            const start = new THREE.Vector3(
+              Math.cos(a) * 14 + Math.sin(a) * sgn * 9,
+              sy,
+              Math.sin(a) * 14 - Math.cos(a) * sgn * 9
+            );
+            m.quaternion.setFromUnitVectors(up, dir.clone().negate());
+            this.group.add(m);
+            this.items.push({
+              obj: m, start: start, dir: dir, L: L, col: new THREE.Color(pal[j % pal.length]),
+              T: 4 + rnd() * 4, off: rnd() * 8, delay: rnd() * 2.0
+            });
+          }
+        } else if (d.type === 'constellations') {
+          // 夜空（半径28mの天球）に星座を描く。星は菱形、星と星を細い線で結び、線は端から順に伸びる。
+          const R = 28;
+          const P = (az, el) => {
+            const a = az * Math.PI / 180;
+            const e = el * Math.PI / 180;
+            return new THREE.Vector3(R * Math.cos(e) * Math.sin(a), R * Math.sin(e), -R * Math.cos(e) * Math.cos(a));
+          };
+          // 星の位置（赤経[時]・赤緯[度]）と明るさ（実視等級）を最も確実に把握している4星座を表示する：
+          //   こと座・カシオペヤ座・みなみじゅうじ座・はくちょう座。
+          // 星の大きさは明るさ(等級)に応じて変わる。azc/elc: 星座の中心を置く夜空の方位角(0=正面奥, +=右)と仰角。
+          // k: 見やすさのための拡大率（小さな星座ほど大きめ）。月（方位約33度）の方向は避けている。
+          // ※ 座標・等級は記憶に基づく（外部の星表では未検証）。
+          const defs = [
+            { // こと座：ベガと、小さな三角形・平行四辺形
+              azc: -55, elc: 42, k: 2.4,
+              stars: [
+                [18.6156, 38.784, 0.03], // 0 ベガ(α)
+                [18.7390, 39.670, 4.60], // 1 ε1/ε2（二重星）
+                [18.7463, 37.605, 4.36], // 2 ζ1
+                [18.9084, 36.899, 4.30], // 3 δ2
+                [18.9824, 32.690, 3.25], // 4 スラファト(γ)
+                [18.8347, 33.363, 3.52]  // 5 シェリアク(β)
+              ],
+              edges: [[0, 1], [1, 2], [2, 0], [2, 3], [3, 4], [4, 5], [5, 2]]
+            },
+            { // カシオペヤ座：W字
+              azc: 95, elc: 42, k: 1.6,
+              stars: [
+                [0.1530, 59.150, 2.28],  // 0 カフ(β)
+                [0.6751, 56.537, 2.24],  // 1 シェダル(α)
+                [0.9451, 60.717, 2.47],  // 2 ツィー(γ)
+                [1.4303, 60.235, 2.68],  // 3 ルクバー(δ)
+                [1.9066, 63.670, 3.38]   // 4 セギン(ε)
+              ],
+              edges: [[0, 1], [1, 2], [2, 3], [3, 4]]
+            },
+            { // みなみじゅうじ座：十字
+              azc: 170, elc: 42, k: 2.2,
+              stars: [
+                [12.4433, -63.099, 0.77], // 0 アクルックス(α)
+                [12.7953, -59.689, 1.25], // 1 ミモザ(β)
+                [12.5194, -57.113, 1.64], // 2 ガクルックス(γ)
+                [12.2524, -58.749, 2.79], // 3 δ
+                [12.3560, -60.401, 3.59]  // 4 ε
+              ],
+              edges: [[0, 2], [1, 3]]
+            },
+            { // はくちょう座：北十字（縦軸=デネブ〜アルビレオ、横軸=翼）
+              azc: -125, elc: 40, k: 0.9,
+              stars: [
+                [20.6905, 45.280, 1.25], // 0 デネブ(α)
+                [20.3704, 40.257, 2.20], // 1 サドル(γ)
+                [19.5120, 27.960, 3.08], // 2 アルビレオ(β)
+                [19.9384, 35.083, 3.89], // 3 η
+                [20.7702, 33.970, 2.48], // 4 ギェナー(ε)
+                [19.7496, 45.131, 2.87], // 5 δ
+                [21.2156, 30.227, 3.20], // 6 ζ
+                [19.4951, 51.730, 3.79], // 7 ι
+                [19.2850, 53.369, 3.77]  // 8 κ
+              ],
+              edges: [[0, 1], [1, 3], [3, 2], [6, 4], [4, 1], [1, 5], [5, 7], [7, 8]]
+            }
+          ];
+          // 赤経・赤緯を、星座の中心まわりの平面に展開して夜空の座標へ置く（東が左、北が上）
+          const place = (def) => {
+            const n = def.stars.length;
+            let ra0 = 0;
+            let dec0 = 0;
+            def.stars.forEach((q) => { ra0 += q[0] / n; dec0 += q[1] / n; });
+            const cd = Math.cos(dec0 * Math.PI / 180);
+            const ce = Math.cos(def.elc * Math.PI / 180);
+            return def.stars.map((q) =>
+              P(def.azc + def.k * (-(q[0] - ra0) * 15 * cd) / ce, def.elc + def.k * (q[1] - dec0))
+            );
+          };
+          const up = new THREE.Vector3(0, 1, 0);
+          const lineGeo = new THREE.CylinderGeometry(0.09, 0.09, 1, 5);
+          lineGeo.translate(0, 0.5, 0);
+          const starGeo = new THREE.OctahedronGeometry(0.4, 0);
+          let idx = 0;
+          defs.forEach((def, ci) => {
+            const start = 1.0 + ci * 1.2;
+            const vs = place(def);
+            vs.forEach((v, vi) => {
+              const m = mk(starGeo, '#e0f2fe');
+              m.position.copy(v);
+              m.visible = false;
+              this.group.add(m);
+              // 明るい星ほど大きく（等級0.85→約1.1倍、等級4以上→0.45倍）
+              const sz = Math.min(1.25, Math.max(0.45, 1.25 - 0.2 * def.stars[vi][2]));
+              this.items.push({ obj: m, kind: 'star', sz: sz, idx: idx++, delay: start + vi * 0.3 });
+            });
+            def.edges.forEach((e, ei) => {
+              const a = vs[e[0]];
+              const b = vs[e[1]];
+              const dir = new THREE.Vector3().subVectors(b, a);
+              const len = dir.length();
+              const m = mk(lineGeo, '#e0f2fe');
+              m.position.copy(a);
+              m.quaternion.setFromUnitVectors(up, dir.normalize());
+              m.visible = false;
+              this.group.add(m);
+              this.items.push({ obj: m, kind: 'line', len: len, idx: idx++, delay: start + 0.25 + ei * 0.35 });
+            });
+          });
+        } else if (d.type === 'pillars') {
+          // 夜の4本の柱（高さ5m）の飾り：頂上の結晶・柱に巻く光の帯・柱のまわりを螺旋状に昇る菱形
+          const H = 5;
+          const spots = [[-6.8, -6.2], [6.8, -6.2], [-6.8, 6.2], [6.8, 6.2]];
+          const capGeo = new THREE.OctahedronGeometry(0.5, 0);
+          capGeo.scale(1, 1.5, 1);
+          const bandGeo = new THREE.TorusGeometry(0.4, 0.035, 8, 28);
+          bandGeo.rotateX(Math.PI / 2);
+          const gemGeo = new THREE.OctahedronGeometry(0.1, 0);
+          spots.forEach((sp, pi) => {
+            const cap = mk(capGeo, '#a78bfa');
+            cap.position.set(sp[0], H + 0.7, sp[1]);
+            // クリスタルの輪郭線：わずかに拡大したワイヤーフレームを重ねる（outline-shell と同じ手法）
+            const capEdge = new THREE.Mesh(capGeo, new THREE.MeshBasicMaterial({ color: new THREE.Color('#e2e8f0'), wireframe: true }));
+            capEdge.scale.setScalar(1.04);
+            cap.add(capEdge);
+            cap.visible = false;
+            this.group.add(cap);
+            this.items.push({ obj: cap, kind: 'cap', ph: pi * 1.3, delay: 1.0 + pi * 0.15 });
+            [1.2, 2.6, 4.0].forEach((by, bi) => {
+              const band = mk(bandGeo, '#22d3ee');
+              band.position.set(sp[0], by, sp[1]);
+              band.visible = false;
+              this.group.add(band);
+              this.items.push({ obj: band, kind: 'band', y: by, ph: pi * 1.3 + bi * 0.4, delay: 1.2 + bi * 0.25 + pi * 0.1 });
+            });
+            for (let g = 0; g < 8; g++) {
+              const gem = mk(gemGeo, '#f0abfc');
+              gem.visible = false;
+              this.group.add(gem);
+              this.items.push({
+                obj: gem, kind: 'gem', cx: sp[0], cz: sp[1], H: H,
+                off: g / 8, ph: pi * 1.3 + g * 0.8, delay: 1.5 + g * 0.1
+              });
+            }
+          });
+        } else if (d.type === 'aurora') {
+          const geo = new THREE.PlaneGeometry(14, 4);
+          for (let j = 0; j < d.count; j++) {
+            const ang = (-1.4 + (2.8 * j) / Math.max(1, d.count - 1)) + 0.0;
+            const radius = 24;
+            const base = new THREE.Vector3(Math.sin(ang) * radius, 10 + (j % 3) * 1.2, -Math.cos(ang) * radius);
+            const g = new THREE.Group();
+            g.position.copy(base);
+            g.lookAt(0, base.y, 0);
+            const plane = mk(geo, pal[j % pal.length], THREE.DoubleSide);
+            g.add(plane);
+            this.group.add(g);
+            this.items.push({ obj: g, inner: plane, base: base, delay: j * 0.25, ph: j * 1.3 });
+          }
+        }
+      },
+
+      popScale: function (delay) {
+        const x = Math.min(1, Math.max(0, (this.t - delay) / 0.5));
+        return x * x * (3 - 2 * x);
+      },
+
+      tick: function (time, delta) {
+        if (!this.on) return;
+        const dt = Math.min(0.1, (delta || 16.6) / 1000);
+        this.t += dt;
+        const t = this.t;
+        const type = this.data.type;
+        const H = this.data.height;
+
+        // 蛍(きらめく菱形)はプレイヤーの近くでは表示しないため、カメラ位置を取得しておく
+        let hasCam = false;
+        if (type === 'fireflies') {
+          const cam = this.el.sceneEl.camera;
+          if (cam) {
+            cam.getWorldPosition(this._camPos);
+            hasCam = true;
+          }
+        }
+
+        for (let i = 0; i < this.strings.length; i++) {
+          this.strings[i].obj.visible = t >= this.strings[i].delay;
+        }
+
+        for (let i = 0; i < this.items.length; i++) {
+          const it = this.items[i];
+          const s = this.popScale(it.delay);
+          const o = it.obj;
+
+          if (type === 'garland') {
+            o.rotation.z = Math.sin(t * 2.2 + it.ph) * 0.25;
+            o.scale.setScalar(s);
+          } else if (type === 'balloons') {
+            o.position.set(
+              it.base.x + Math.sin(t * 0.7 + it.ph) * 0.08,
+              it.base.y + Math.sin(t * 1.2 + it.ph) * 0.12,
+              it.base.z
+            );
+            o.rotation.y += dt * 0.3;
+            o.scale.setScalar(s);
+          } else if (type === 'confetti') {
+            o.position.y -= it.sp * dt;
+            if (o.position.y < 0.03) o.position.y += H;
+            o.position.x += Math.sin(t * 1.3 + it.ph) * 0.004;
+            o.rotation.x += it.spin * dt;
+            o.rotation.z += it.spin * 0.7 * dt;
+            o.scale.setScalar(s);
+          } else if (type === 'fireflies') {
+            o.position.set(
+              it.base.x + Math.cos(t * it.sp + it.ph) * it.r,
+              it.base.y + Math.sin(t * it.sp * 1.3 + it.ph) * 0.4,
+              it.base.z + Math.sin(t * it.sp + it.ph) * it.r
+            );
+            o.rotation.y += dt * 2.0;
+            // プレイヤーから2.5m以内では非表示、4mで通常表示（その間は小さくなってフェード）
+            let nf = 1;
+            if (hasCam) {
+              const dist = o.position.distanceTo(this._camPos);
+              const q = Math.min(1, Math.max(0, (dist - 2.5) / 1.5));
+              nf = q * q * (3 - 2 * q);
+            }
+            o.visible = nf > 0.01;
+            // 小さな状態(0.6倍)から少しだけ(0.75倍まで)大きくなる控えめなきらめき
+            o.scale.setScalar(s * nf * (0.6 + 0.15 * (0.5 + 0.5 * Math.sin(t * 3 + it.ph))));
+          } else if (type === 'lanterns') {
+            const y = 0.8 + ((it.y0 + t * it.sp) % (H + 1));
+            o.position.set(it.base.x + Math.sin(t * 0.5 + it.ph) * 0.4, y, it.base.z);
+            o.rotation.y += dt * 0.5;
+            o.scale.setScalar(s);
+          } else if (type === 'arches') {
+            o.scale.set(s, s, s);
+            this.tmpC.setHSL(0.5 + 0.35 * (0.5 + 0.5 * Math.sin(t * 1.6 - it.idx * 0.9)), 0.85, 0.62);
+            setPortalColor(o, this.tmpC);
+          } else if (type === 'meteors') {
+            const ph = ((t + it.off) % it.T) / it.T;
+            const AF = 0.26;
+            const act = ph < AF && t >= it.delay;
+            o.visible = act;
+            if (act) {
+              const k = ph / AF;
+              o.position.copy(it.start).addScaledVector(it.dir, it.L * k);
+              // 出現直後は夜空から浮かび上がり、地面を越えた後は夜空の色へ溶けていく
+              const fin = Math.min(1, k / 0.12);
+              const fout = Math.min(1, Math.max(0, (k - 0.65) / 0.35));
+              const vis = fin * fin * (3 - 2 * fin) * (1 - fout * fout * (3 - 2 * fout));
+              this.tmpC.copy(this.skyC).lerp(it.col, vis);
+              setPortalColor(o, this.tmpC);
+            }
+          } else if (type === 'constellations') {
+            o.visible = s > 0.001;
+            if (it.kind === 'line') {
+              o.scale.set(1, Math.max(0.001, it.len * s), 1);
+            } else {
+              o.scale.setScalar(s * it.sz * (0.9 + 0.15 * Math.sin(t * 2.5 + it.idx)));
+              o.rotation.y += dt * 1.2;
+            }
+            this.tmpC.setHSL(0.5 + 0.35 * (0.5 + 0.5 * Math.sin(t * 0.9 + it.idx * 0.7)), 0.7, 0.78);
+            setPortalColor(o, this.tmpC);
+          } else if (type === 'pillars') {
+            o.visible = s > 0.001;
+            if (it.kind === 'cap') {
+              o.scale.setScalar(s * (1 + 0.05 * Math.sin(t * 2.0 + it.ph)));
+              o.rotation.y += dt * 0.8;
+              this.tmpC.setHSL(0.5 + 0.4 * (0.5 + 0.5 * Math.sin(t * 0.8 + it.ph)), 0.85, 0.65);
+            } else if (it.kind === 'band') {
+              o.scale.setScalar(s * (1 + 0.05 * Math.sin(t * 2.0 + it.ph)));
+              this.tmpC.setHSL(0.5 + 0.4 * (0.5 + 0.5 * Math.sin(t * 1.2 - it.y * 0.8 + it.ph)), 0.85, 0.62);
+            } else {
+              // 菱形が柱のまわりを螺旋を描いて昇り、両端で小さくなって現れ・消える
+              const u = (t * 0.3 + it.off) % 1;
+              const ang = t * 1.4 + it.ph + u * 6;
+              o.position.set(it.cx + Math.cos(ang) * 0.75, 0.4 + u * (it.H - 0.8), it.cz + Math.sin(ang) * 0.75);
+              o.rotation.y += dt * 2.0;
+              o.scale.setScalar(s * Math.sin(u * Math.PI) * (0.9 + 0.3 * Math.sin(t * 3 + it.ph)));
+              this.tmpC.setHSL(0.5 + 0.4 * (0.5 + 0.5 * Math.sin(t * 0.9 + it.ph)), 0.8, 0.72);
+            }
+            setPortalColor(o, this.tmpC);
+          } else if (type === 'sprouts') {
+            o.scale.set(s, it.h * s * (1 + 0.08 * Math.sin(t * 1.6 + it.ph)), s);
+            o.rotation.z = it.tilt + Math.sin(t * 0.8 + it.ph) * 0.05;
+            this.tmpC.setHSL(0.5 + 0.35 * (0.5 + 0.5 * Math.sin(t * 0.5 + it.ph)), 0.8, 0.6);
+            setPortalColor(o, this.tmpC);
+          } else if (type === 'ripples') {
+            const ph = (t * 0.18 + it.off) % 1;
+            const r = 0.4 + (it.rmax - 0.4) * ph;
+            o.visible = t >= it.delay;
+            o.scale.set(r / 12, 1, r / 12);
+            this.tmpC.setHSL(0.5 + 0.3 * (0.5 + 0.5 * Math.sin(t * 0.6 + it.off * 6.28)), 0.8, 0.6);
+            this.tmpC.lerp(this.darkC, Math.pow(ph, 1.4));
+            setPortalColor(o, this.tmpC);
+          } else if (type === 'beams') {
+            const w = 1 + 0.35 * Math.sin(t * 2.0 + it.ph);
+            o.scale.set(w * s, it.h * s, w * s);
+            this.tmpC.setHSL(0.5 + 0.3 * (0.5 + 0.5 * Math.sin(t * 0.7 + it.ph)), 0.85, 0.65);
+            setPortalColor(o, this.tmpC);
+          } else if (type === 'aurora') {
+            o.position.y = it.base.y + Math.sin(t * 0.6 + it.ph) * 0.5;
+            if (it.inner) it.inner.rotation.z = Math.sin(t * 0.4 + it.ph) * 0.06;
+            o.scale.set(s, s * (1 + 0.1 * Math.sin(t * 0.8 + it.ph)), 1);
+          }
+        }
+      },
+
+      remove: function () {
+        POWER_STATE.listeners.delete(this.onState);
+      }
+    });
+
+    /**
+     * [追加] 装置起動後にだけせり上がって現れるコンポーネント (reveal-on-power)
+     * 起動前は非表示。床に接した柱などを想定し、Y方向へ伸びるように出現する。
+     */
+    AFRAME.registerComponent('reveal-on-power', {
+      init: function () {
+        this.baseY = this.el.object3D.position.y;
+        this.s = 0;
+        this.target = 0;
+        this.el.object3D.visible = false;
+        this.onState = (st) => {
+          this.target = st.deviceOn ? 1 : 0;
+        };
+        POWER_STATE.subscribe(this.onState);
+      },
+
+      tick: function (time, delta) {
+        if (this.s === this.target) return;
+        const step = ((delta || 16.6) / 1000) / 1.2;
+        this.s = this.target > this.s
+          ? Math.min(this.target, this.s + step)
+          : Math.max(this.target, this.s - step);
+        const k = this.s * this.s * (3 - 2 * this.s);
+        this.el.object3D.visible = this.s > 0.001;
+        this.el.object3D.scale.set(1, Math.max(0.001, k), 1);
+        this.el.object3D.position.y = this.baseY * k;
+      },
+
+      remove: function () {
+        POWER_STATE.listeners.delete(this.onState);
+      }
+    });
+
+    /**
+     * 2. ゲート境界通過判定コンポーネント (portal-gate)
+     */
+    AFRAME.registerComponent('portal-gate', {
+      schema: {
+        width: { type: 'number', default: 2.0 },
+        height: { type: 'number', default: 2.6 },
+        portalSystem: { type: 'selector' }
+      },
+
+      init: function () {
+        this.cameraWorldPos = new THREE.Vector3();
+        this.localPos = new THREE.Vector3();
+        this.prevLocalZ = null;
+      },
+
+      tick: function () {
+        const camera = this.el.sceneEl.camera;
+        if (!camera) return;
+
+        if (camera.parent) {
+          camera.parent.updateMatrixWorld(true);
+        } else {
+          camera.updateMatrixWorld(true);
+        }
+        camera.getWorldPosition(this.cameraWorldPos);
+
+        this.el.object3D.updateMatrixWorld(true);
+        this.localPos.copy(this.cameraWorldPos);
+        this.el.object3D.worldToLocal(this.localPos);
+
+        const sysEl = this.data.portalSystem;
+        const sys = sysEl?.components['portal-system'];
+        const switchZ = sys ? sys.currentSwitchZ : 0;
+
+        const relZ = this.localPos.z - switchZ;
+
+        if (this.prevLocalZ !== null) {
+          const crossedPlane =
+            (this.prevLocalZ > 0 && relZ <= 0) ||
+            (this.prevLocalZ < 0 && relZ >= 0);
+
+          if (crossedPlane) {
+            const halfW = this.data.width * 0.5;
+            const withinX = Math.abs(this.localPos.x) <= halfW;
+            const withinY = this.localPos.y >= 0 && this.localPos.y <= this.data.height;
+
+            if (withinX && withinY) {
+              if (sys) {
+                const nextSpace = sys.data.currentSpace === 'day' ? 'night' : 'day';
+                sys.updateSpaceState(nextSpace);
+                sys.updateDynamicBoundaries(this.localPos.x, this.localPos.y, this.localPos.z, true);
+                sys.updateClipPlaneDirection(true);
+              }
+            }
+          }
+        }
+
+        this.prevLocalZ = relZ;
+      }
+    });
+
+    /**
+     * 3. VRコントローラー（サムスティック）移動用コンポーネント (thumbstick-locomotion)
+     */
+    AFRAME.registerComponent('thumbstick-locomotion', {
+      schema: {
+        speed: { type: 'number', default: 2.5 }
+      },
+
+      init: function () {
+        this.axisX = 0;
+        this.axisY = 0;
+        this.direction = new THREE.Vector3();
+        this.right = new THREE.Vector3();
+        this.moveVec = new THREE.Vector3();
+        this.upVec = new THREE.Vector3(0, 1, 0);
+
+        this.el.addEventListener('thumbstickmoved', (evt) => {
+          this.axisX = evt.detail.x;
+          this.axisY = evt.detail.y;
+        });
+      },
+
+      tick: function (time, delta) {
+        if (Math.abs(this.axisX) < 0.1 && Math.abs(this.axisY) < 0.1) return;
+
+        const dt = delta / 1000;
+        const rig = this.el.parentEl;
+        const camera = this.el.sceneEl.camera;
+        if (!rig || !camera) return;
+
+        camera.getWorldDirection(this.direction);
+        this.direction.y = 0;
+        if (this.direction.lengthSq() > 0) {
+          this.direction.normalize();
+        }
+
+        this.right.crossVectors(this.direction, this.upVec).normalize();
+
+        this.moveVec.set(0, 0, 0);
+        this.moveVec.addScaledVector(this.direction, -this.axisY * this.data.speed * dt);
+        this.moveVec.addScaledVector(this.right, this.axisX * this.data.speed * dt);
+
+        rig.object3D.position.add(this.moveVec);
+        rig.object3D.updateMatrixWorld(true);
+      }
+    });
+  </script>
+  <style>
+    #debug-bar {
+      position: fixed;
+      top: 12px;
+      left: 12px;
+      z-index: 999;
+      background: rgba(0, 0, 0, 0.72);
+      color: #fff;
+      font-family: sans-serif;
+      font-size: 13px;
+      padding: 8px 12px;
+      border-radius: 6px;
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    #debug-bar button {
+      cursor: pointer;
+      padding: 4px 8px;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body style="margin: 0; overflow: hidden;">
+
+  <div id="debug-bar">
+    <span>現在空間: <strong id="hud-space">昼の部屋 (Day)</strong></span>
+    <span id="hud-puzzle">謎解き進行中</span>
+    <span id="hud-power">動力: 停止中</span>
+    <button type="button" onclick="window.__toggleMaskDebug()">マスク位置表示 ON/OFF</button>
+    <button type="button" onclick="window.__resetPuzzle()">新問題（再抽選）</button>
+  </div>
+  <script>
+    let __maskDebugState = false;
+    window.__toggleMaskDebug = function () {
+      __maskDebugState = !__maskDebugState;
+      const sys = document.querySelector('#portal-manager')?.components['portal-system'];
+      if (sys) sys.toggleMaskDebug(__maskDebugState);
+    };
+    window.__resetPuzzle = function () {
+      PUZZLE_STATE.resetPuzzle();
+      POWER_STATE.reset();
+      const sys = document.querySelector('#portal-manager')?.components['portal-system'];
+      if (sys) sys.updateHud();
+    };
+
+    // 動力供給ギミックの進行状況をHUDへ表示
+    function updatePowerHud() {
+      const el = document.getElementById('hud-power');
+      if (!el) return;
+      const n = POWER_STATE.sources.filter(Boolean).length;
+      let text;
+      if (!PUZZLE_STATE.solved) {
+        text = '動力: 停止中（色合わせを先に解こう）';
+      } else if (POWER_STATE.deviceOn) {
+        text = '動力: 装置起動！ 空間が変化中';
+      } else if (POWER_STATE.delivered) {
+        text = '動力: 昼の装置へ電力到達 → 装置をクリック';
+      } else if (n < 2) {
+        text = '動力: 夜の部屋の動力源 ' + n + '/2 起動';
+      } else {
+        text = '動力: 電力伝送中…';
+      }
+      el.textContent = text;
+    }
+    PUZZLE_STATE.subscribe(updatePowerHud);
+    POWER_STATE.subscribe(updatePowerHud);
+  </script>
+
+  <a-scene
+    renderer="stencil: true; antialias: true; colorManagement: true;"
+    webxr="optionalFeatures: local-floor, bounded-floor;"
+    background="color: #000000"
+    cursor="rayOrigin: mouse"
+    raycaster="objects: .interactive-gimmick"
+  >
+    <a-entity id="rig" position="0 0 2.6">
+      <a-camera
+        id="player-camera"
+        position="0 1.6 0"
+        wasd-controls="acceleration: 25"
+        look-controls="pointerLockEnabled: false"
+      ></a-camera>
+
+      <a-entity
+        oculus-touch-controls="hand: left"
+        thumbstick-locomotion="speed: 2.5"
+        raycaster="objects: .interactive-gimmick"
+      ></a-entity>
+      <a-entity
+        oculus-touch-controls="hand: right"
+        thumbstick-locomotion="speed: 2.5"
+        raycaster="objects: .interactive-gimmick"
+      ></a-entity>
+    </a-entity>
+
+    <a-entity
+      id="portal-manager"
+      portal-system="
+        dayRoom: #day-room;
+        nightRoom: #night-room;
+        portalMask: #portal-mask;
+        portalFrame: #portal-frame;
+        portalGate: #portal-gate-entity;
+        currentSpace: day;
+      "
+    ></a-entity>
+
+    <!-- 電力フロー進行管理 -->
+    <a-entity id="power-manager" power-flow></a-entity>
+
+    <a-entity
+      id="portal-gate-entity"
+      position="0 0 0"
+      portal-gate="width: 2.0; height: 2.6; portalSystem: #portal-manager;"
+    >
+      <a-plane
+        id="portal-mask"
+        position="0 1.3 0"
+        width="2.0"
+        height="2.6"
+      ></a-plane>
+
+      <a-entity id="portal-frame">
+        <a-box position="-1.1 1.3 0" width="0.2" height="2.6" depth="0.28" material="color: #3a3d42; roughness: 0.7"></a-box>
+        <a-box position="1.1 1.3 0" width="0.2" height="2.6" depth="0.28" material="color: #3a3d42; roughness: 0.7"></a-box>
+        <a-box position="0 2.7 0" width="2.4" height="0.2" depth="0.28" material="color: #3a3d42; roughness: 0.7"></a-box>
+        <a-box position="0 0.01 0" width="2.0" height="0.02" depth="0.24" material="color: #d4af37; emissive: #554411; roughness: 0.4"></a-box>
+      </a-entity>
+    </a-entity>
+
+    <!-- 空間A: 昼の部屋（広さ 22m × 22m） -->
+    <a-entity id="day-room">
+      <a-sphere radius="36" material="color: #7cc6fe; shader: flat; side: back" state-tint="off: #7cc6fe; on: #ffc9e8"></a-sphere>
+      <a-sphere position="-10 16 -15" radius="2.0" material="color: #fffbe0; shader: flat" state-tint="off: #fffbe0; on: #fff27a"></a-sphere>
+
+      <a-plane position="0 0 0" rotation="-90 0 0" width="22" height="22" material="color: #e8dcc5; shader: flat" state-tint="off: #e8dcc5; on: #fff0d6"></a-plane>
+      <a-plane position="0 0.002 0" rotation="-90 0 0" width="22" height="22" material="color: #cbbba0; wireframe: true; wireframeLinewidth: 1" state-tint="off: #cbbba0; on: #ffb347"></a-plane>
+
+      <!-- 外周の塀（±11m）。角は前後(Z)の塀を22.3mに伸ばして覆い、左右(X)の塀は21.7mに縮めて重ならないようにしている -->
+      <a-box position="0 0.6 -11" width="22.3" height="1.2" depth="0.3" material="color: #f4efe6; shader: flat" state-tint="off: #f4efe6; on: #ffb3c7"></a-box>
+      <a-box position="0 0.6 11" width="22.3" height="1.2" depth="0.3" material="color: #f4efe6; shader: flat" state-tint="off: #f4efe6; on: #ffb3c7"></a-box>
+      <a-box position="-11 0.6 0" width="0.3" height="1.2" depth="21.7" material="color: #e6dfd3; shader: flat" state-tint="off: #e6dfd3; on: #a5f3fc"></a-box>
+      <a-box position="11 0.6 0" width="0.3" height="1.2" depth="21.7" material="color: #e6dfd3; shader: flat" state-tint="off: #e6dfd3; on: #a5f3fc"></a-box>
+
+      <!-- 前側の柵（#gate-fence-front） -->
+      <a-entity id="gate-fence-front" position="0 0 0.55" portal-puzzle="role: gate-fence">
+        <a-box position="-0.75 1.1 0" width="0.08" height="2.2" depth="0.08" material="color: #475569; shader: flat"></a-box>
+        <a-box position="-0.25 1.1 0" width="0.08" height="2.2" depth="0.08" material="color: #475569; shader: flat"></a-box>
+        <a-box position="0.25 1.1 0" width="0.08" height="2.2" depth="0.08" material="color: #475569; shader: flat"></a-box>
+        <a-box position="0.75 1.1 0" width="0.08" height="2.2" depth="0.08" material="color: #475569; shader: flat"></a-box>
+        <a-box position="0 0.55 0" width="1.95" height="0.08" depth="0.1" material="color: #475569; shader: flat"></a-box>
+        <a-box position="0 1.45 0" width="1.95" height="0.08" depth="0.1" material="color: #475569; shader: flat"></a-box>
+        <a-box position="0 2.15 0" width="1.95" height="0.1" depth="0.12" material="color: #334155; shader: flat"></a-box>
+      </a-entity>
+
+      <!-- 後ろ側の柵（#gate-fence-back） -->
+      <a-entity id="gate-fence-back" position="0 0 -0.55" portal-puzzle="role: gate-fence">
+        <a-box position="-0.75 1.1 0" width="0.08" height="2.2" depth="0.08" material="color: #475569; shader: flat"></a-box>
+        <a-box position="-0.25 1.1 0" width="0.08" height="2.2" depth="0.08" material="color: #475569; shader: flat"></a-box>
+        <a-box position="0.25 1.1 0" width="0.08" height="2.2" depth="0.08" material="color: #475569; shader: flat"></a-box>
+        <a-box position="0.75 1.1 0" width="0.08" height="2.2" depth="0.08" material="color: #475569; shader: flat"></a-box>
+        <a-box position="0 0.55 0" width="1.95" height="0.08" depth="0.1" material="color: #475569; shader: flat"></a-box>
+        <a-box position="0 1.45 0" width="1.95" height="0.08" depth="0.1" material="color: #475569; shader: flat"></a-box>
+        <a-box position="0 2.15 0" width="1.95" height="0.1" depth="0.12" material="color: #334155; shader: flat"></a-box>
+      </a-entity>
+
+      <!-- 昼のクリスタル台座とクリスタル 1・2・3（夜のヒント結晶と同じ座標に配置・初期消灯） -->
+      <a-cylinder position="0 0.5 -5.8" radius="0.3" height="1.0" material="color: #d6cbb8; shader: flat"></a-cylinder>
+      <a-octahedron
+        id="day-dial-0"
+        class="interactive-gimmick"
+        position="0 1.5 -5.8"
+        radius="0.42"
+        material="color: #4b5563; shader: flat"
+        outline-shell="color: #ffffff; scale: 1.04"
+        portal-puzzle="role: day-dial; slot: 0; spinSpeed: 0.8"
+      ></a-octahedron>
+
+      <a-cylinder position="-2.0 0.5 4.6" radius="0.3" height="1.0" material="color: #d6cbb8; shader: flat"></a-cylinder>
+      <a-octahedron
+        id="day-dial-1"
+        class="interactive-gimmick"
+        position="-2.0 1.5 4.6"
+        radius="0.42"
+        material="color: #4b5563; shader: flat"
+        outline-shell="color: #ffffff; scale: 1.04"
+        portal-puzzle="role: day-dial; slot: 1; spinSpeed: 0.8"
+      ></a-octahedron>
+
+      <a-cylinder position="2.0 0.5 4.6" radius="0.3" height="1.0" material="color: #d6cbb8; shader: flat"></a-cylinder>
+      <a-octahedron
+        id="day-dial-2"
+        class="interactive-gimmick"
+        position="2.0 1.5 4.6"
+        radius="0.42"
+        material="color: #4b5563; shader: flat"
+        outline-shell="color: #ffffff; scale: 1.04"
+        portal-puzzle="role: day-dial; slot: 2; spinSpeed: 0.8"
+      ></a-octahedron>
+
+      <!-- 空間の柱（広さに合わせて四隅側へ配置） -->
+      <!-- [変更] 柱は装置起動前は非表示（起動後に高さ5mまでせり上がり、旗飾りの支柱になる） -->
+      <a-cylinder position="-6.8 2.5 -6.2" radius="0.3" height="5.0" material="color: #d6cbb8; shader: flat" state-tint="off: #d6cbb8; on: #fb7185" reveal-on-power></a-cylinder>
+      <a-cylinder position="6.8 2.5 -6.2" radius="0.3" height="5.0" material="color: #d6cbb8; shader: flat" state-tint="off: #d6cbb8; on: #fbbf24" reveal-on-power></a-cylinder>
+      <a-cylinder position="-6.8 2.5 6.2" radius="0.3" height="5.0" material="color: #d6cbb8; shader: flat" state-tint="off: #d6cbb8; on: #34d399" reveal-on-power></a-cylinder>
+      <a-cylinder position="6.8 2.5 6.2" radius="0.3" height="5.0" material="color: #d6cbb8; shader: flat" state-tint="off: #d6cbb8; on: #60a5fa" reveal-on-power></a-cylinder>
+
+      <!-- [追加] 装置起動前の飾り：木 -->
+      <a-entity position="-8.2 0 -3.5">
+        <a-cylinder position="0 0.5 0" radius="0.12" height="1.0" material="color: #8b6b4a; shader: flat"></a-cylinder>
+        <a-cone position="0 1.9 0" radius-bottom="0.85" radius-top="0" height="1.8" material="color: #6dbf73; shader: flat"></a-cone>
+        <a-cone position="0 2.8 0" radius-bottom="0.6" radius-top="0" height="1.3" material="color: #8fd694; shader: flat"></a-cone>
+      </a-entity>
+      <a-entity position="8.0 0 -3.0">
+        <a-cylinder position="0 0.5 0" radius="0.12" height="1.0" material="color: #8b6b4a; shader: flat"></a-cylinder>
+        <a-cone position="0 1.9 0" radius-bottom="0.85" radius-top="0" height="1.8" material="color: #6dbf73; shader: flat"></a-cone>
+        <a-cone position="0 2.8 0" radius-bottom="0.6" radius-top="0" height="1.3" material="color: #8fd694; shader: flat"></a-cone>
+      </a-entity>
+      <a-entity position="-8.0 0 3.0">
+        <a-cylinder position="0 0.5 0" radius="0.12" height="1.0" material="color: #8b6b4a; shader: flat"></a-cylinder>
+        <a-cone position="0 1.9 0" radius-bottom="0.85" radius-top="0" height="1.8" material="color: #6dbf73; shader: flat"></a-cone>
+        <a-cone position="0 2.8 0" radius-bottom="0.6" radius-top="0" height="1.3" material="color: #8fd694; shader: flat"></a-cone>
+      </a-entity>
+      <a-entity position="8.2 0 2.5">
+        <a-cylinder position="0 0.5 0" radius="0.12" height="1.0" material="color: #8b6b4a; shader: flat"></a-cylinder>
+        <a-cone position="0 1.9 0" radius-bottom="0.85" radius-top="0" height="1.8" material="color: #6dbf73; shader: flat"></a-cone>
+        <a-cone position="0 2.8 0" radius-bottom="0.6" radius-top="0" height="1.3" material="color: #8fd694; shader: flat"></a-cone>
+      </a-entity>
+
+      <!-- [変更] 装置起動前の飾り：とんがった草むら（細い円錐を放射状に束ねた、尖った茂み） -->
+      <a-entity position="-4.5 0 -7.5" rotation="0 20 0" scale="1.5 1.5 1.5">
+        <a-entity rotation="0 0 0"><a-entity rotation="0 0 0"><a-cone position="0 0.72 0" radius-bottom="0.13" radius-top="0" height="1.45" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 10 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.50 0" radius-bottom="0.11" radius-top="0" height="1.00" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 82 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.56 0" radius-bottom="0.11" radius-top="0" height="1.12" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 154 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.62 0" radius-bottom="0.11" radius-top="0" height="1.24" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 226 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.50 0" radius-bottom="0.11" radius-top="0" height="1.00" segments-radial="5" segments-height="1" material="color: #3f9b5e; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 298 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.56 0" radius-bottom="0.11" radius-top="0" height="1.12" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 30 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 90 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 150 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #3f9b5e; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 210 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 270 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 330 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+      </a-entity>
+      <a-entity position="4.8 0 -7.8" rotation="0 -35 0" scale="1.7 1.7 1.7">
+        <a-entity rotation="0 0 0"><a-entity rotation="0 0 0"><a-cone position="0 0.72 0" radius-bottom="0.13" radius-top="0" height="1.45" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 10 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.50 0" radius-bottom="0.11" radius-top="0" height="1.00" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 82 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.56 0" radius-bottom="0.11" radius-top="0" height="1.12" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 154 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.62 0" radius-bottom="0.11" radius-top="0" height="1.24" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 226 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.50 0" radius-bottom="0.11" radius-top="0" height="1.00" segments-radial="5" segments-height="1" material="color: #3f9b5e; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 298 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.56 0" radius-bottom="0.11" radius-top="0" height="1.12" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 30 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 90 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 150 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #3f9b5e; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 210 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 270 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 330 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+      </a-entity>
+      <a-entity position="-5.0 0 8.0" rotation="0 60 0" scale="1.4 1.4 1.4">
+        <a-entity rotation="0 0 0"><a-entity rotation="0 0 0"><a-cone position="0 0.72 0" radius-bottom="0.13" radius-top="0" height="1.45" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 10 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.50 0" radius-bottom="0.11" radius-top="0" height="1.00" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 82 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.56 0" radius-bottom="0.11" radius-top="0" height="1.12" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 154 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.62 0" radius-bottom="0.11" radius-top="0" height="1.24" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 226 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.50 0" radius-bottom="0.11" radius-top="0" height="1.00" segments-radial="5" segments-height="1" material="color: #3f9b5e; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 298 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.56 0" radius-bottom="0.11" radius-top="0" height="1.12" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 30 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 90 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 150 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #3f9b5e; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 210 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 270 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 330 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+      </a-entity>
+      <a-entity position="5.0 0 8.2" rotation="0 -10 0" scale="1.6 1.6 1.6">
+        <a-entity rotation="0 0 0"><a-entity rotation="0 0 0"><a-cone position="0 0.72 0" radius-bottom="0.13" radius-top="0" height="1.45" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 10 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.50 0" radius-bottom="0.11" radius-top="0" height="1.00" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 82 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.56 0" radius-bottom="0.11" radius-top="0" height="1.12" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 154 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.62 0" radius-bottom="0.11" radius-top="0" height="1.24" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 226 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.50 0" radius-bottom="0.11" radius-top="0" height="1.00" segments-radial="5" segments-height="1" material="color: #3f9b5e; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 298 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.56 0" radius-bottom="0.11" radius-top="0" height="1.12" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 30 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 90 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 150 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #3f9b5e; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 210 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 270 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 330 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+      </a-entity>
+      <a-entity position="-6.5 0 -0.5" rotation="0 100 0" scale="1.2 1.2 1.2">
+        <a-entity rotation="0 0 0"><a-entity rotation="0 0 0"><a-cone position="0 0.72 0" radius-bottom="0.13" radius-top="0" height="1.45" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 10 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.50 0" radius-bottom="0.11" radius-top="0" height="1.00" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 82 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.56 0" radius-bottom="0.11" radius-top="0" height="1.12" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 154 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.62 0" radius-bottom="0.11" radius-top="0" height="1.24" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 226 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.50 0" radius-bottom="0.11" radius-top="0" height="1.00" segments-radial="5" segments-height="1" material="color: #3f9b5e; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 298 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.56 0" radius-bottom="0.11" radius-top="0" height="1.12" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 30 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 90 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 150 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #3f9b5e; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 210 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 270 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 330 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+      </a-entity>
+      <a-entity position="6.5 0 0.5" rotation="0 -70 0" scale="1.3 1.3 1.3">
+        <a-entity rotation="0 0 0"><a-entity rotation="0 0 0"><a-cone position="0 0.72 0" radius-bottom="0.13" radius-top="0" height="1.45" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 10 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.50 0" radius-bottom="0.11" radius-top="0" height="1.00" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 82 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.56 0" radius-bottom="0.11" radius-top="0" height="1.12" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 154 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.62 0" radius-bottom="0.11" radius-top="0" height="1.24" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 226 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.50 0" radius-bottom="0.11" radius-top="0" height="1.00" segments-radial="5" segments-height="1" material="color: #3f9b5e; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 298 0"><a-entity rotation="0 0 -22"><a-cone position="0 0.56 0" radius-bottom="0.11" radius-top="0" height="1.12" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 30 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 90 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 150 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #3f9b5e; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 210 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #4fae6a; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 270 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.33 0" radius-bottom="0.10" radius-top="0" height="0.65" segments-radial="5" segments-height="1" material="color: #6dc481; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity rotation="0 330 0"><a-entity rotation="0 0 -55"><a-cone position="0 0.36 0" radius-bottom="0.10" radius-top="0" height="0.73" segments-radial="5" segments-height="1" material="color: #8fd9a0; shader: flat"></a-cone></a-entity></a-entity>
+      </a-entity>
+      <!-- [追加] 装置起動前の飾り：ベンチ -->
+      <a-entity position="-5.0 0 -1.8">
+        <a-box position="0 0.45 0" width="1.4" height="0.08" depth="0.4" material="color: #b08968; shader: flat"></a-box>
+        <a-box position="-0.55 0.22 0" width="0.08" height="0.44" depth="0.35" material="color: #8b6b4a; shader: flat"></a-box>
+        <a-box position="0.55 0.22 0" width="0.08" height="0.44" depth="0.35" material="color: #8b6b4a; shader: flat"></a-box>
+      </a-entity>
+      <a-entity position="5.0 0 -1.8">
+        <a-box position="0 0.45 0" width="1.4" height="0.08" depth="0.4" material="color: #b08968; shader: flat"></a-box>
+        <a-box position="-0.55 0.22 0" width="0.08" height="0.44" depth="0.35" material="color: #8b6b4a; shader: flat"></a-box>
+        <a-box position="0.55 0.22 0" width="0.08" height="0.44" depth="0.35" material="color: #8b6b4a; shader: flat"></a-box>
+      </a-entity>
+
+      <!-- [追加] 昼の導線（ゲート昼側 → 昼の装置）。夜の導線から連続して電力が流れ込む -->
+      <a-entity power-path="chain: td; points: 0 0.3, 0 7.15; dim: #b9a98a; lit: #facc15; palette: day"></a-entity>
+
+      <!-- [追加] 昼の装置（電力が届くと脈動し、クリックで起動 → 空間が華やかに変化） -->
+      <a-cylinder position="0 0.25 7.8" radius="0.6" height="0.5" material="color: #9ca3af; shader: flat"></a-cylinder>
+      <a-box
+        position="0 0.9 7.8"
+        width="0.8"
+        height="0.8"
+        depth="0.8"
+        material="color: #4b5563; shader: flat"
+        state-tint="off: #4b5563; on: #f59e0b"
+      ></a-box>
+      <a-torus
+        class="interactive-gimmick"
+        position="0 0.55 7.8"
+        rotation="-90 0 0"
+        radius="0.75"
+        radius-tubular="0.05"
+        material="color: #6b7280; shader: flat"
+        power-node="kind: device; index: 0; off: #6b7280; ready: #facc15; on: #fde047; spin: false; bobHeight: 0"
+      ></a-torus>
+      <a-dodecahedron
+        id="day-device-core"
+        class="interactive-gimmick"
+        position="0 1.75 7.8"
+        radius="0.36"
+        material="color: #6b7280; shader: flat"
+        outline-shell="color: #ffffff; scale: 1.04"
+        power-node="kind: device; index: 0; off: #6b7280; ready: #facc15; on: #fde047; spin: true; bobHeight: 0.06"
+      ></a-dodecahedron>
+
+      <!-- [追加] 昼の華やか演出（装置起動後に出現：旗・風船・紙吹雪） -->
+      <a-entity party-fx="type: garland; palette: day; count: 16; from: -6.8 5.0 -6.2; to: 6.8 5.0 -6.2"></a-entity>
+      <a-entity party-fx="type: garland; palette: day; count: 16; from: -6.8 5.0 6.2; to: 6.8 5.0 6.2"></a-entity>
+      <a-entity party-fx="type: garland; palette: day; count: 14; from: -6.8 5.0 -6.2; to: -6.8 5.0 6.2"></a-entity>
+      <a-entity party-fx="type: garland; palette: day; count: 14; from: 6.8 5.0 -6.2; to: 6.8 5.0 6.2"></a-entity>
+      <a-entity party-fx="type: balloons; palette: day; count: 18; area: 9; seed: 3"></a-entity>
+      <a-entity party-fx="type: confetti; palette: day; count: 70; area: 9.5; height: 6; seed: 5"></a-entity>
+    </a-entity>
+
+    <!-- 空間B: 夜の部屋（広さ 22m × 22m・昼と同じ座標にヒント結晶を配置） -->
+    <a-entity id="night-room">
+      <a-sphere radius="35.5" material="color: #070b19; shader: flat; side: back" state-tint="off: #070b19; on: #1a0b3d"></a-sphere>
+      <a-sphere position="9 14 -14" radius="1.6" material="color: #f5f3ce; shader: flat" state-tint="off: #f5f3ce; on: #e9d5ff" state-scale="on: 2.4; duration: 4"></a-sphere>
+
+      <!-- 夜空の星の球体は削除（星は起動後の星座・流星で表現する） -->
+
+      <a-plane position="0 0.001 0" rotation="-90 0 0" width="22" height="22" material="color: #131826; shader: flat" state-tint="off: #131826; on: #1b1740"></a-plane>
+      <a-plane position="0 0.003 0" rotation="-90 0 0" width="22" height="22" material="color: #263859; wireframe: true; wireframeLinewidth: 1" state-tint="off: #263859; on: #8b5cf6"></a-plane>
+
+      <!-- 外周の塀（±11m）。角は前後(Z)の塀を22.3mに伸ばして覆い、左右(X)の塀は21.7mに縮めて重ならないようにしている -->
+      <a-box position="0 0.6 -11" width="22.3" height="1.2" depth="0.3" material="color: #1c2438; shader: flat" state-tint="off: #1c2438; on: #3b2a75"></a-box>
+      <a-box position="0 0.6 11" width="22.3" height="1.2" depth="0.3" material="color: #1c2438; shader: flat" state-tint="off: #1c2438; on: #3b2a75"></a-box>
+      <a-box position="-11 0.6 0" width="0.3" height="1.2" depth="21.7" material="color: #161d2e; shader: flat" state-tint="off: #161d2e; on: #2a2160"></a-box>
+      <a-box position="11 0.6 0" width="0.3" height="1.2" depth="21.7" material="color: #161d2e; shader: flat" state-tint="off: #161d2e; on: #2a2160"></a-box>
+
+      <!-- ヒント1（昼のクリスタル1と同じ座標） -->
+      <a-cylinder position="0 0.5 -5.8" radius="0.3" height="1.0" material="color: #1e293b; shader: flat"></a-cylinder>
+      <a-octahedron
+        id="night-hint-0"
+        position="0 1.5 -5.8"
+        radius="0.42"
+        material="color: #ef4444; shader: flat"
+        outline-shell="color: #e2e8f0; scale: 1.04"
+        portal-puzzle="role: night-hint; slot: 0; spinSpeed: 0.8"
+      ></a-octahedron>
+
+      <!-- ヒント2（昼のクリスタル2と同じ座標） -->
+      <a-cylinder position="-2.0 0.5 4.6" radius="0.3" height="1.0" material="color: #1e293b; shader: flat"></a-cylinder>
+      <a-octahedron
+        id="night-hint-1"
+        position="-2.0 1.5 4.6"
+        radius="0.42"
+        material="color: #3b82f6; shader: flat"
+        outline-shell="color: #e2e8f0; scale: 1.04"
+        portal-puzzle="role: night-hint; slot: 1; spinSpeed: 0.8"
+      ></a-octahedron>
+
+      <!-- ヒント3（昼のクリスタル3と同じ座標・後ろ側へ回り込んで覗く用） -->
+      <a-cylinder position="2.0 0.5 4.6" radius="0.3" height="1.0" material="color: #1e293b; shader: flat"></a-cylinder>
+      <a-octahedron
+        id="night-hint-2"
+        position="2.0 1.5 4.6"
+        radius="0.42"
+        material="color: #eab308; shader: flat"
+        outline-shell="color: #e2e8f0; scale: 1.04"
+        portal-puzzle="role: night-hint; slot: 2; spinSpeed: 0.8"
+      ></a-octahedron>
+
+      <!-- 夜の柱（広さに合わせて四隅側へ配置） -->
+      <!-- [変更] 柱は装置起動前は非表示（起動後に昼と同じ高さ5mまでせり上がり、頂上の結晶・光の帯・昇る菱形で飾られる） -->
+      <a-cylinder position="-6.8 2.5 -6.2" radius="0.3" height="5.0" material="color: #1e293b; shader: flat" state-tint="off: #1e293b; on: #7c3aed" reveal-on-power></a-cylinder>
+      <a-cylinder position="6.8 2.5 -6.2" radius="0.3" height="5.0" material="color: #1e293b; shader: flat" state-tint="off: #1e293b; on: #06b6d4" reveal-on-power></a-cylinder>
+      <a-cylinder position="-6.8 2.5 6.2" radius="0.3" height="5.0" material="color: #1e293b; shader: flat" state-tint="off: #1e293b; on: #06b6d4" reveal-on-power></a-cylinder>
+      <a-cylinder position="6.8 2.5 6.2" radius="0.3" height="5.0" material="color: #1e293b; shader: flat" state-tint="off: #1e293b; on: #7c3aed" reveal-on-power></a-cylinder>
+
+      <!-- [追加] 装置起動前の飾り：針葉樹 -->
+      <a-entity position="-8.2 0 -3.5">
+        <a-cylinder position="0 0.5 0" radius="0.12" height="1.0" material="color: #2a2540; shader: flat"></a-cylinder>
+        <a-cone position="0 1.9 0" radius-bottom="0.85" radius-top="0" height="1.8" material="color: #0f3d46; shader: flat" state-tint="off: #0f3d46; on: #6d28d9"></a-cone>
+        <a-cone position="0 2.8 0" radius-bottom="0.6" radius-top="0" height="1.3" material="color: #155e75; shader: flat" state-tint="off: #155e75; on: #22d3ee"></a-cone>
+      </a-entity>
+      <a-entity position="8.0 0 -3.0">
+        <a-cylinder position="0 0.5 0" radius="0.12" height="1.0" material="color: #2a2540; shader: flat"></a-cylinder>
+        <a-cone position="0 1.9 0" radius-bottom="0.85" radius-top="0" height="1.8" material="color: #0f3d46; shader: flat" state-tint="off: #0f3d46; on: #6d28d9"></a-cone>
+        <a-cone position="0 2.8 0" radius-bottom="0.6" radius-top="0" height="1.3" material="color: #155e75; shader: flat" state-tint="off: #155e75; on: #22d3ee"></a-cone>
+      </a-entity>
+      <a-entity position="-8.0 0 3.0">
+        <a-cylinder position="0 0.5 0" radius="0.12" height="1.0" material="color: #2a2540; shader: flat"></a-cylinder>
+        <a-cone position="0 1.9 0" radius-bottom="0.85" radius-top="0" height="1.8" material="color: #0f3d46; shader: flat" state-tint="off: #0f3d46; on: #6d28d9"></a-cone>
+        <a-cone position="0 2.8 0" radius-bottom="0.6" radius-top="0" height="1.3" material="color: #155e75; shader: flat" state-tint="off: #155e75; on: #22d3ee"></a-cone>
+      </a-entity>
+      <a-entity position="8.2 0 2.5">
+        <a-cylinder position="0 0.5 0" radius="0.12" height="1.0" material="color: #2a2540; shader: flat"></a-cylinder>
+        <a-cone position="0 1.9 0" radius-bottom="0.85" radius-top="0" height="1.8" material="color: #0f3d46; shader: flat" state-tint="off: #0f3d46; on: #6d28d9"></a-cone>
+        <a-cone position="0 2.8 0" radius-bottom="0.6" radius-top="0" height="1.3" material="color: #155e75; shader: flat" state-tint="off: #155e75; on: #22d3ee"></a-cone>
+      </a-entity>
+
+
+
+      <!-- [追加] 夜の地上の飾り（動力源の起動前も後も存在する）：枯れ木・街灯・岩・焚き火（街灯は起動後に色が移ろう） -->
+      <a-entity position="-3.8 0 -8.4" rotation="0 10 0">
+        <a-cone position="0 1.3 0" radius-bottom="0.17" radius-top="0.05" height="2.6" segments-radial="7" material="color: #2b2438; shader: flat"></a-cone>
+        <a-entity position="0 1.5 0" rotation="0 0 0"><a-entity rotation="0 0 -42"><a-cone position="0 0.60 0" radius-bottom="0.05" radius-top="0.01" height="1.2" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 1.8 0" rotation="0 100 0"><a-entity rotation="0 0 -36"><a-cone position="0 0.50 0" radius-bottom="0.05" radius-top="0.01" height="1.0" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 2.0 0" rotation="0 200 0"><a-entity rotation="0 0 -45"><a-cone position="0 0.55 0" radius-bottom="0.05" radius-top="0.01" height="1.1" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 2.3 0" rotation="0 290 0"><a-entity rotation="0 0 -32"><a-cone position="0 0.45 0" radius-bottom="0.05" radius-top="0.01" height="0.9" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 1.2 0" rotation="0 150 0"><a-entity rotation="0 0 -50"><a-cone position="0 0.40 0" radius-bottom="0.05" radius-top="0.01" height="0.8" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+      </a-entity>
+      <a-entity position="4.2 0 -8.6" rotation="0 80 0">
+        <a-cone position="0 1.3 0" radius-bottom="0.17" radius-top="0.05" height="2.6" segments-radial="7" material="color: #2b2438; shader: flat"></a-cone>
+        <a-entity position="0 1.5 0" rotation="0 0 0"><a-entity rotation="0 0 -42"><a-cone position="0 0.60 0" radius-bottom="0.05" radius-top="0.01" height="1.2" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 1.8 0" rotation="0 100 0"><a-entity rotation="0 0 -36"><a-cone position="0 0.50 0" radius-bottom="0.05" radius-top="0.01" height="1.0" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 2.0 0" rotation="0 200 0"><a-entity rotation="0 0 -45"><a-cone position="0 0.55 0" radius-bottom="0.05" radius-top="0.01" height="1.1" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 2.3 0" rotation="0 290 0"><a-entity rotation="0 0 -32"><a-cone position="0 0.45 0" radius-bottom="0.05" radius-top="0.01" height="0.9" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 1.2 0" rotation="0 150 0"><a-entity rotation="0 0 -50"><a-cone position="0 0.40 0" radius-bottom="0.05" radius-top="0.01" height="0.8" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+      </a-entity>
+      <a-entity position="-8.8 0 7.8" rotation="0 150 0">
+        <a-cone position="0 1.3 0" radius-bottom="0.17" radius-top="0.05" height="2.6" segments-radial="7" material="color: #2b2438; shader: flat"></a-cone>
+        <a-entity position="0 1.5 0" rotation="0 0 0"><a-entity rotation="0 0 -42"><a-cone position="0 0.60 0" radius-bottom="0.05" radius-top="0.01" height="1.2" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 1.8 0" rotation="0 100 0"><a-entity rotation="0 0 -36"><a-cone position="0 0.50 0" radius-bottom="0.05" radius-top="0.01" height="1.0" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 2.0 0" rotation="0 200 0"><a-entity rotation="0 0 -45"><a-cone position="0 0.55 0" radius-bottom="0.05" radius-top="0.01" height="1.1" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 2.3 0" rotation="0 290 0"><a-entity rotation="0 0 -32"><a-cone position="0 0.45 0" radius-bottom="0.05" radius-top="0.01" height="0.9" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 1.2 0" rotation="0 150 0"><a-entity rotation="0 0 -50"><a-cone position="0 0.40 0" radius-bottom="0.05" radius-top="0.01" height="0.8" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+      </a-entity>
+      <a-entity position="9.0 0 -7.8" rotation="0 220 0">
+        <a-cone position="0 1.3 0" radius-bottom="0.17" radius-top="0.05" height="2.6" segments-radial="7" material="color: #2b2438; shader: flat"></a-cone>
+        <a-entity position="0 1.5 0" rotation="0 0 0"><a-entity rotation="0 0 -42"><a-cone position="0 0.60 0" radius-bottom="0.05" radius-top="0.01" height="1.2" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 1.8 0" rotation="0 100 0"><a-entity rotation="0 0 -36"><a-cone position="0 0.50 0" radius-bottom="0.05" radius-top="0.01" height="1.0" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 2.0 0" rotation="0 200 0"><a-entity rotation="0 0 -45"><a-cone position="0 0.55 0" radius-bottom="0.05" radius-top="0.01" height="1.1" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 2.3 0" rotation="0 290 0"><a-entity rotation="0 0 -32"><a-cone position="0 0.45 0" radius-bottom="0.05" radius-top="0.01" height="0.9" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+        <a-entity position="0 1.2 0" rotation="0 150 0"><a-entity rotation="0 0 -50"><a-cone position="0 0.40 0" radius-bottom="0.05" radius-top="0.01" height="0.8" segments-radial="5" material="color: #2b2438; shader: flat"></a-cone></a-entity></a-entity>
+      </a-entity>
+      <a-entity position="-2.2 0 1.8">
+        <a-cylinder position="0 0.1 0" radius="0.16" height="0.2" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 1.3 0" radius="0.05" height="2.6" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 2.6 0" radius="0.2" height="0.07" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 2.8 0" radius="0.16" height="0.36" material="color: #fcd34d; shader: flat" glow-cycle="off: #fcd34d; phase: 0.0"></a-cylinder>
+        <a-cone position="0 3.08 0" radius-bottom="0.27" radius-top="0" height="0.26" material="color: #1f2937; shader: flat" state-tint="off: #1f2937; on: #4c1d95"></a-cone>
+      </a-entity>
+      <a-entity position="2.2 0 1.8">
+        <a-cylinder position="0 0.1 0" radius="0.16" height="0.2" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 1.3 0" radius="0.05" height="2.6" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 2.6 0" radius="0.2" height="0.07" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 2.8 0" radius="0.16" height="0.36" material="color: #fcd34d; shader: flat" glow-cycle="off: #fcd34d; phase: 1.1"></a-cylinder>
+        <a-cone position="0 3.08 0" radius-bottom="0.27" radius-top="0" height="0.26" material="color: #1f2937; shader: flat" state-tint="off: #1f2937; on: #4c1d95"></a-cone>
+      </a-entity>
+      <a-entity position="-1.4 0 -4.7">
+        <a-cylinder position="0 0.1 0" radius="0.16" height="0.2" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 1.3 0" radius="0.05" height="2.6" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 2.6 0" radius="0.2" height="0.07" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 2.8 0" radius="0.16" height="0.36" material="color: #fcd34d; shader: flat" glow-cycle="off: #fcd34d; phase: 2.2"></a-cylinder>
+        <a-cone position="0 3.08 0" radius-bottom="0.27" radius-top="0" height="0.26" material="color: #1f2937; shader: flat" state-tint="off: #1f2937; on: #4c1d95"></a-cone>
+      </a-entity>
+      <a-entity position="1.4 0 -4.7">
+        <a-cylinder position="0 0.1 0" radius="0.16" height="0.2" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 1.3 0" radius="0.05" height="2.6" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 2.6 0" radius="0.2" height="0.07" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 2.8 0" radius="0.16" height="0.36" material="color: #fcd34d; shader: flat" glow-cycle="off: #fcd34d; phase: 3.3"></a-cylinder>
+        <a-cone position="0 3.08 0" radius-bottom="0.27" radius-top="0" height="0.26" material="color: #1f2937; shader: flat" state-tint="off: #1f2937; on: #4c1d95"></a-cone>
+      </a-entity>
+      <a-entity position="-5.8 0 4.2">
+        <a-cylinder position="0 0.1 0" radius="0.16" height="0.2" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 1.3 0" radius="0.05" height="2.6" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 2.6 0" radius="0.2" height="0.07" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 2.8 0" radius="0.16" height="0.36" material="color: #fcd34d; shader: flat" glow-cycle="off: #fcd34d; phase: 4.4"></a-cylinder>
+        <a-cone position="0 3.08 0" radius-bottom="0.27" radius-top="0" height="0.26" material="color: #1f2937; shader: flat" state-tint="off: #1f2937; on: #4c1d95"></a-cone>
+      </a-entity>
+      <a-entity position="5.8 0 4.2">
+        <a-cylinder position="0 0.1 0" radius="0.16" height="0.2" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 1.3 0" radius="0.05" height="2.6" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 2.6 0" radius="0.2" height="0.07" material="color: #1f2937; shader: flat"></a-cylinder>
+        <a-cylinder position="0 2.8 0" radius="0.16" height="0.36" material="color: #fcd34d; shader: flat" glow-cycle="off: #fcd34d; phase: 5.5"></a-cylinder>
+        <a-cone position="0 3.08 0" radius-bottom="0.27" radius-top="0" height="0.26" material="color: #1f2937; shader: flat" state-tint="off: #1f2937; on: #4c1d95"></a-cone>
+      </a-entity>
+      <a-dodecahedron position="-5.5 0.25 -5.0" rotation="0 20 0" radius="0.55" scale="1 0.65 1" material="color: #3b4560; shader: flat"></a-dodecahedron>
+      <a-dodecahedron position="-4.7 0.16 -5.6" rotation="0 70 0" radius="0.35" scale="1 0.65 1" material="color: #2f3a52; shader: flat"></a-dodecahedron>
+      <a-dodecahedron position="5.8 0.27 -5.2" rotation="0 -30 0" radius="0.6" scale="1 0.65 1" material="color: #475569; shader: flat"></a-dodecahedron>
+      <a-dodecahedron position="6.5 0.14 -5.7" rotation="0 10 0" radius="0.3" scale="1 0.65 1" material="color: #3b4560; shader: flat"></a-dodecahedron>
+      <a-dodecahedron position="-6.5 0.23 4.8" rotation="0 45 0" radius="0.5" scale="1 0.65 1" material="color: #2f3a52; shader: flat"></a-dodecahedron>
+      <a-dodecahedron position="6.0 0.25 7.5" rotation="0 -60 0" radius="0.55" scale="1 0.65 1" material="color: #475569; shader: flat"></a-dodecahedron>
+      <a-dodecahedron position="-9.0 0.27 0.5" rotation="0 15 0" radius="0.6" scale="1 0.65 1" material="color: #3b4560; shader: flat"></a-dodecahedron>
+      <a-dodecahedron position="9.2 0.23 -0.8" rotation="0 100 0" radius="0.5" scale="1 0.65 1" material="color: #2f3a52; shader: flat"></a-dodecahedron>
+      <a-dodecahedron position="-1.8 0.20 8.5" rotation="0 30 0" radius="0.45" scale="1 0.65 1" material="color: #475569; shader: flat"></a-dodecahedron>
+      <a-dodecahedron position="2.6 0.18 8.8" rotation="0 -20 0" radius="0.4" scale="1 0.65 1" material="color: #3b4560; shader: flat"></a-dodecahedron>
+      <a-entity position="5.5 0 0.8">
+        <a-dodecahedron position="0.55 0.08 0.00" radius="0.15" scale="1 0.7 1" material="color: #475569; shader: flat"></a-dodecahedron>
+        <a-dodecahedron position="0.39 0.08 0.39" radius="0.15" scale="1 0.7 1" material="color: #475569; shader: flat"></a-dodecahedron>
+        <a-dodecahedron position="0.00 0.08 0.55" radius="0.15" scale="1 0.7 1" material="color: #475569; shader: flat"></a-dodecahedron>
+        <a-dodecahedron position="-0.39 0.08 0.39" radius="0.15" scale="1 0.7 1" material="color: #475569; shader: flat"></a-dodecahedron>
+        <a-dodecahedron position="-0.55 0.08 0.00" radius="0.15" scale="1 0.7 1" material="color: #475569; shader: flat"></a-dodecahedron>
+        <a-dodecahedron position="-0.39 0.08 -0.39" radius="0.15" scale="1 0.7 1" material="color: #475569; shader: flat"></a-dodecahedron>
+        <a-dodecahedron position="-0.00 0.08 -0.55" radius="0.15" scale="1 0.7 1" material="color: #475569; shader: flat"></a-dodecahedron>
+        <a-dodecahedron position="0.39 0.08 -0.39" radius="0.15" scale="1 0.7 1" material="color: #475569; shader: flat"></a-dodecahedron>
+        <a-cylinder position="0 0.12 0" rotation="0 25 90" radius="0.07" height="0.9" material="color: #5b4636; shader: flat"></a-cylinder>
+        <a-cylinder position="0 0.2 0" rotation="0 -40 90" radius="0.07" height="0.9" material="color: #4a382b; shader: flat"></a-cylinder>
+        <a-entity animation="property: scale; from: 1 0.85 1; to: 1.1 1.22 1.1; dir: alternate; dur: 380; loop: true; easing: easeInOutSine">
+          <a-cone position="0 0.45 0" radius-bottom="0.3" radius-top="0" height="0.9" segments-radial="6" material="color: #ef4444; shader: flat"></a-cone>
+          <a-cone position="0 0.42 0" radius-bottom="0.2" radius-top="0" height="0.7" segments-radial="6" material="color: #fb923c; shader: flat"></a-cone>
+          <a-cone position="0 0.36 0" radius-bottom="0.1" radius-top="0" height="0.45" segments-radial="6" material="color: #fde047; shader: flat"></a-cone>
+        </a-entity>
+      </a-entity>
+      <a-cylinder position="4.58 0.17 -0.12" rotation="0 45 90" radius="0.17" height="1.3" material="color: #5b4636; shader: flat"></a-cylinder>
+      <a-cylinder position="6.42 0.17 1.72" rotation="0 45 90" radius="0.17" height="1.3" material="color: #5b4636; shader: flat"></a-cylinder>
+      <!-- [追加] 動力源A・B（色合わせ解除後にクリックで起動。起動すると床の導線へ力が流れ出す） -->
+      <a-cylinder position="-3.2 0.3 -3.0" radius="0.5" height="0.6" material="color: #1e293b; shader: flat"></a-cylinder>
+      <a-torus
+        class="interactive-gimmick"
+        position="-3.2 0.75 -3.0"
+        rotation="-90 0 0"
+        radius="0.7"
+        radius-tubular="0.05"
+        material="color: #475569; shader: flat"
+        power-node="kind: source; index: 0; off: #475569; ready: #06b6d4; on: #22d3ee; spin: false; bobHeight: 0"
+      ></a-torus>
+      <a-dodecahedron
+        id="power-source-0"
+        class="interactive-gimmick"
+        position="-3.2 1.5 -3.0"
+        radius="0.4"
+        material="color: #475569; shader: flat"
+        outline-shell="color: #e2e8f0; scale: 1.04"
+        power-node="kind: source; index: 0; off: #475569; ready: #06b6d4; on: #22d3ee; spin: true; bobHeight: 0.08"
+      ></a-dodecahedron>
+
+      <a-cylinder position="3.2 0.3 -3.0" radius="0.5" height="0.6" material="color: #1e293b; shader: flat"></a-cylinder>
+      <a-torus
+        class="interactive-gimmick"
+        position="3.2 0.75 -3.0"
+        rotation="-90 0 0"
+        radius="0.7"
+        radius-tubular="0.05"
+        material="color: #475569; shader: flat"
+        power-node="kind: source; index: 1; off: #475569; ready: #06b6d4; on: #22d3ee; spin: false; bobHeight: 0"
+      ></a-torus>
+      <a-dodecahedron
+        id="power-source-1"
+        class="interactive-gimmick"
+        position="3.2 1.5 -3.0"
+        radius="0.4"
+        material="color: #475569; shader: flat"
+        outline-shell="color: #e2e8f0; scale: 1.04"
+        power-node="kind: source; index: 1; off: #475569; ready: #06b6d4; on: #22d3ee; spin: true; bobHeight: 0.08"
+      ></a-dodecahedron>
+
+      <!-- [追加] 夜の導線（動力源 → 合流点 → ゲート夜側）。ゲート通過後は昼の導線へ続く -->
+      <a-entity power-path="chain: a; points: -2.5 -3.0, 0 -3.0; dim: #2d3a55; lit: #22d3ee; palette: night"></a-entity>
+      <a-entity power-path="chain: b; points: 2.5 -3.0, 0 -3.0; dim: #2d3a55; lit: #22d3ee; palette: night"></a-entity>
+      <a-entity power-path="chain: tn; points: 0 -3.0, 0 -0.3; dim: #2d3a55; lit: #22d3ee; palette: night; fit: true"></a-entity>
+      <a-cylinder
+        position="0 0.02 -3.0"
+        radius="0.32"
+        height="0.04"
+        material="color: #2d3a55; shader: flat"
+        power-node="kind: hub; off: #2d3a55; on: #67e8f9; spin: false; bobHeight: 0"
+      ></a-cylinder>
+
+      <!-- [追加] 夜の幻想演出（装置起動後に出現：浮遊してきらめく菱形・流星群。月は state-scale で拡大） -->
+      <a-entity party-fx="type: fireflies; palette: night; count: 54; area: 11; height: 8; seed: 7"></a-entity>
+      <a-entity party-fx="type: meteors; palette: night; count: 12; seed: 13"></a-entity>
+      <!-- [追加] 夜空に線で描かれてきらめく星座：こと座・カシオペヤ座・みなみじゅうじ座・はくちょう座（装置起動後に出現） -->
+      <a-entity party-fx="type: constellations; palette: night"></a-entity>
+      <!-- [追加] 夜の柱の飾り（装置起動後に出現：頂上の結晶・光の帯・昇る菱形） -->
+      <a-entity party-fx="type: pillars; palette: night"></a-entity>
+    </a-entity>
+
+  </a-scene>
+</body>
+</html>
